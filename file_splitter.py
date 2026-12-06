@@ -1,9 +1,10 @@
-import os
-import shutil
-import tempfile
-import subprocess
 import math
+import os
 import re
+import shlex
+import shutil
+import subprocess
+import tempfile
 from typing import List, NamedTuple, Optional
 
 class SplitResult(NamedTuple):
@@ -12,12 +13,21 @@ class SplitResult(NamedTuple):
     temp_dir: Optional[str]
 
 def format_bytes(bytes_val: int) -> str:
-    if bytes_val == 0:
+    if bytes_val <= 0:
         return "0 Bytes"
     sizes = ["Bytes", "KB", "MB", "GB", "TB"]
-    import math
-    i = int(math.floor(math.log(bytes_val) / math.log(1024)))
+    i = min(int(math.floor(math.log(bytes_val) / math.log(1024))), len(sizes) - 1)
     return f"{round(bytes_val / math.pow(1024, i), 2)} {sizes[i]}"
+
+def _quote_cmd_part_if_needed(name: str) -> str:
+    if any(c in name for c in ' \t&|;()<>$`"\'^'):
+        return f'"{name.replace(chr(34), "")}"'
+    return name
+
+def _quote_posix_part_if_needed(name: str) -> str:
+    if any(c in name for c in ' \t&|;()<>$`"\''):
+        return shlex.quote(name)
+    return name
 
 def create_manifest_file(original_path: str, part_paths: List[str], temp_dir: str, is_rar: bool, format_bytes_fn, log_fn) -> None:
     try:
@@ -40,10 +50,10 @@ def create_manifest_file(original_path: str, part_paths: List[str], temp_dir: st
             else:
                 f.write("  Combine the parts sequentially using command line tools:\n")
                 f.write("  - Windows Command Prompt:\n")
-                parts_cmd_win = " + ".join([os.path.basename(p) for p in part_paths])
+                parts_cmd_win = " + ".join([_quote_cmd_part_if_needed(os.path.basename(p)) for p in part_paths])
                 f.write(f"    copy /b {parts_cmd_win} \"{orig_name}\"\n")
                 f.write("  - Linux/macOS Terminal:\n")
-                parts_cmd_nix = " ".join([os.path.basename(p) for p in part_paths])
+                parts_cmd_nix = " ".join([_quote_posix_part_if_needed(os.path.basename(p)) for p in part_paths])
                 f.write(f"    cat {parts_cmd_nix} > \"{orig_name}\"\n")
         log_fn(f"Created manifest instructions: {os.path.basename(manifest_path)}")
     except Exception as e:
@@ -103,6 +113,8 @@ def split_large_file(
     log_fn,
     max_split_size: int = 1950 * 1024 * 1024
 ) -> SplitResult:
+    if not os.path.isfile(filePath):
+        raise FileNotFoundError(f"File not found or not a regular file: {filePath}")
     file_size = os.path.getsize(filePath)
     if file_size <= max_split_size:
         return SplitResult(paths=[filePath], is_split=False, temp_dir=None)
@@ -131,7 +143,7 @@ def split_large_file(
     if is_rar:
         log_fn(f"Using system RAR utility for authentic split RAR volumes (-m0 zero-compression)...")
         archive_base = os.path.join(temp_dir, file_name)
-        cmd = [rar_bin, "a", "-m0", f"-v{part_size_mb}m", "-y", archive_base, filePath]
+        cmd = [rar_bin, "a", "-m0", f"-v{part_size_mb}m", "-ep", "-@", "-y", "--", archive_base, filePath]
         try:
             subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=timeout)
 
@@ -140,7 +152,7 @@ def split_large_file(
 
             part_paths = []
             for f in sorted(os.listdir(temp_dir), key=natural_sort_key):
-                if f.startswith(file_name) and f.endswith(".rar"):
+                if f.lower().endswith(".rar"):
                     part_paths.append(os.path.join(temp_dir, f))
 
             if part_paths:
@@ -149,6 +161,8 @@ def split_large_file(
                 if os.path.exists(manifest_path):
                     part_paths.append(manifest_path)
                 return SplitResult(paths=part_paths, is_split=True, temp_dir=temp_dir)
+            log_fn("System RAR produced no .rar volumes. Cleaning up and falling back to raw splitting...")
+            _purge_rar_fragments(temp_dir, log_fn)
         except subprocess.TimeoutExpired:
             log_fn(f"System RAR command timed out after {timeout} seconds. Cleaning up partial RAR volumes...")
             _purge_rar_fragments(temp_dir, log_fn)

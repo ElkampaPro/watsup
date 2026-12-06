@@ -14,6 +14,7 @@ const {
     secureAtomicWriteJson,
     writeQrSecurely,
     enforceSecurePermissions,
+    isProtectedInternalPath,
     fetchGroupsList,
     resolveWhatsAppVersion,
     getReconnectDelayMs,
@@ -822,8 +823,15 @@ test('handleBackgroundError side/lateral error during active send does not impac
         connectionState: { status: 'connected' },
         getSock: () => ({
             sendMessage: async (jid, content) => {
-                content.document.stream.resume();
-                return deferred.promise;
+                const stream = content.document.stream;
+                const drained = new Promise((resolve) => {
+                    stream.on('end', resolve);
+                    stream.on('close', resolve);
+                    stream.on('error', resolve);
+                });
+                stream.resume();
+                const [res] = await Promise.all([deferred.promise, drained]);
+                return res;
             }
         })
     });
@@ -1062,4 +1070,107 @@ test('getReconnectDelayMs applies capped exponential backoff', () => {
     assert.equal(getReconnectDelayMs(-5), 3000);
     assert.equal(getReconnectDelayMs(NaN), 3000);
     assert.equal(getReconnectDelayMs('invalid'), 3000);
+});
+
+test('POST /api/send rejects 0-byte files, symlinks, and protected internal security files', async (t) => {
+    const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'watsup-send-sec-'));
+    const customAuthDir = path.join(tempDirectory, 'auth_info_baileys');
+    fs.mkdirSync(customAuthDir, { recursive: true });
+    const credsFile = path.join(customAuthDir, 'creds.json');
+    fs.writeFileSync(credsFile, '{"me":{"id":"123"}}', 'utf8');
+
+    const customTokenPath = path.join(tempDirectory, '.watsup_ipc_token');
+    const token = 'f'.repeat(64);
+    fs.writeFileSync(customTokenPath, token, 'utf8');
+
+    const emptyFile = path.join(tempDirectory, 'empty.bin');
+    fs.writeFileSync(emptyFile, Buffer.alloc(0));
+
+    const validFile = path.join(tempDirectory, 'valid.bin');
+    fs.writeFileSync(validFile, 'hello world', 'utf8');
+
+    const symlinkFile = path.join(tempDirectory, 'link_to_valid.bin');
+
+    const app = createApp({
+        ipcToken: token,
+        authDir: customAuthDir,
+        tokenPath: customTokenPath,
+        connectionState: { status: 'connected' },
+        getSock: () => ({
+            sendMessage: async (jid, content) => {
+                content.document.stream.resume();
+                return { key: { id: 'ok' } };
+            }
+        })
+    });
+
+    const listener = await listen(app);
+    try {
+        const emptyRes = await makeRequest(listener.port, '/api/send', 'POST', token, {
+            filePath: emptyFile,
+            recipient: '213661834572'
+        });
+        assert.equal(emptyRes.statusCode, 400);
+        assert.match(emptyRes.body.error, /empty/i);
+
+        const credsRes = await makeRequest(listener.port, '/api/send', 'POST', token, {
+            filePath: credsFile,
+            recipient: '213661834572'
+        });
+        assert.equal(credsRes.statusCode, 403);
+        assert.match(credsRes.body.error, /Forbidden/i);
+
+        const tokenRes = await makeRequest(listener.port, '/api/send', 'POST', token, {
+            filePath: customTokenPath,
+            recipient: '213661834572'
+        });
+        assert.equal(tokenRes.statusCode, 403);
+
+        let symlinkCreated = true;
+        try {
+            fs.symlinkSync(validFile, symlinkFile);
+        } catch (err) {
+            symlinkCreated = false;
+        }
+        if (symlinkCreated) {
+            const symRes = await makeRequest(listener.port, '/api/send', 'POST', token, {
+                filePath: symlinkFile,
+                recipient: '213661834572'
+            });
+            assert.equal(symRes.statusCode, 400);
+            assert.match(symRes.body.error, /Symbolic links/i);
+        }
+    } finally {
+        await closeServer(listener.server);
+        fs.rmSync(tempDirectory, { recursive: true, force: true });
+    }
+});
+
+test('isProtectedInternalPath identifies auth files and tokens while allowing user files', () => {
+    const authCreds = path.join(__dirname, 'auth_info_baileys', 'creds.json');
+    const ipcToken = path.join(__dirname, '.watsup_ipc_token');
+    const normalUserFile = path.join(os.tmpdir(), 'user_video.mp4');
+
+    assert.equal(isProtectedInternalPath(authCreds), true);
+    assert.equal(isProtectedInternalPath(ipcToken), true);
+    assert.equal(isProtectedInternalPath(normalUserFile), false);
+});
+
+test('sanitizePayload handles circular references and redacts expanded sensitive keys', () => {
+    const payload = {
+        authorization: 'Bearer secret123',
+        cookie: 'session=abc',
+        secret: 'top-secret',
+        password: 'hunter2',
+        safe: 'visible'
+    };
+    payload.self = payload;
+
+    const sanitized = sanitizePayload(payload);
+    assert.equal(sanitized.authorization, '[REDACTED_AUTHORIZATION]');
+    assert.equal(sanitized.cookie, '[REDACTED_COOKIE]');
+    assert.equal(sanitized.secret, '[REDACTED_SECRET]');
+    assert.equal(sanitized.password, '[REDACTED_PASSWORD]');
+    assert.equal(sanitized.safe, 'visible');
+    assert.equal(sanitized.self, '[REDACTED_CIRCULAR]');
 });

@@ -2042,12 +2042,82 @@ test_setup_desktop_shortcuts() {
     echo "✅ setup_desktop_shortcuts Icon Selection passed!"
 }
 
+test_query_engine_status_stdin_token() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    echo "🧪 Running Test: query_engine_status Stdin Token Safety..."
+    setup_success_mocks
+
+    local valid_token="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+    # Reject invalid token without invoking curl
+    if query_engine_status "bad-token" 2 2>/dev/null; then
+        echo "❌ query_engine_status accepted malformed token!"
+        assert_test_fail
+    fi
+    if grep -q "curl" "$TEST_TEMP_DIR/mock_calls.log" 2>/dev/null; then
+        echo "❌ curl was invoked for malformed token!"
+        assert_test_fail
+    fi
+
+    # Valid token invokes curl with -K - and keeps token out of argv
+    query_engine_status "$valid_token" 2 || assert_test_fail
+    if ! grep -q -- "-K -" "$TEST_TEMP_DIR/mock_calls.log"; then
+        echo "❌ curl was not invoked with -K - config via stdin!"
+        assert_test_fail
+    fi
+    if grep -q "$valid_token" "$TEST_TEMP_DIR/mock_calls.log"; then
+        echo "❌ Secret IPC token leaked into curl argv!"
+        assert_test_fail
+    fi
+
+    assert_test_pass
+    echo "✅ query_engine_status Stdin Token Safety passed!"
+}
+
+test_setup_desktop_shortcuts_rejects_symlink() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    echo "🧪 Running Test: setup_desktop_shortcuts Symlink Rejection..."
+    setup_success_mocks
+
+    local saved_app_dir="$APP_DIR"
+    local fake_app_dir="$TEST_TEMP_DIR/fake_app_sym"
+    PATH="$SYSTEM_PATH" mkdir -p "$fake_app_dir"
+    export APP_DIR="$fake_app_dir"
+
+    PATH="$SYSTEM_PATH" rm -rf "$TEST_HOME_DIR/Desktop" "$TEST_HOME_DIR/.local"
+    PATH="$SYSTEM_PATH" mkdir -p "$TEST_HOME_DIR/Desktop"
+    PATH="$SYSTEM_PATH" mkdir -p "$TEST_HOME_DIR/.local/share/applications"
+
+    local victim_file="$TEST_TEMP_DIR/shortcut_victim.txt"
+    echo "ORIGINAL_PROTECTED_CONTENT" > "$victim_file"
+
+    ln -s "$victim_file" "$TEST_HOME_DIR/Desktop/watsup.desktop" 2>/dev/null
+    if [ -L "$TEST_HOME_DIR/Desktop/watsup.desktop" ]; then
+        if setup_desktop_shortcuts 2>/dev/null; then
+            echo "❌ setup_desktop_shortcuts should fail when target is a symlink!"
+            assert_test_fail
+        fi
+        if [ "$(cat "$victim_file")" != "ORIGINAL_PROTECTED_CONTENT" ]; then
+            echo "❌ Symlink victim file was overwritten by setup_desktop_shortcuts!"
+            assert_test_fail
+        fi
+    fi
+
+    export APP_DIR="$saved_app_dir"
+    PATH="$SYSTEM_PATH" rm -rf "$fake_app_dir" "$victim_file"
+
+    assert_test_pass
+    echo "✅ setup_desktop_shortcuts Symlink Rejection passed!"
+}
+
 # Run all test cases in order
 test_sandbox_safety_enforced_on_mocks
 test_nonexistent_evil_sibling_path_rejected
 test_verify_perms_unbound_safety
 test_stat_mock_queries_and_verify_perms
 test_setup_desktop_shortcuts
+test_query_engine_status_stdin_token
+test_setup_desktop_shortcuts_rejects_symlink
 test_sourcing_traps
 test_boundary_checks
 test_sourcing_fails_on_symlink_escape

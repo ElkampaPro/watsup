@@ -119,7 +119,10 @@ class TestFileSplitter(unittest.TestCase):
             f.write(b"x" * 25)
 
         def mock_run(cmd, *args, **kwargs):
-            temp_dir = os.path.dirname(cmd[5])
+            self.assertIn("-ep", cmd)
+            self.assertIn("-@", cmd)
+            self.assertIn("--", cmd)
+            temp_dir = os.path.dirname(cmd[-2])
             for i in range(1, 3):
                 with open(os.path.join(temp_dir, f"large.txt.part{i:02d}.rar"), "wb") as f_rar:
                     f_rar.write(b"rarpart")
@@ -132,6 +135,33 @@ class TestFileSplitter(unittest.TestCase):
             self.assertEqual(len(res.paths), 3)
             self.assertEqual(os.path.basename(res.paths[-1]), "manifest.txt")
             self.assertTrue(res.paths[0].endswith(".part01.rar"))
+
+    def test_split_large_file_rar_input_file_extension(self):
+        test_file = os.path.join(self.temp_root, "archive.rar")
+        with open(test_file, "wb") as f:
+            f.write(b"x" * 25)
+
+        def mock_run(cmd, *args, **kwargs):
+            temp_dir = os.path.dirname(cmd[-2])
+            # rar strips trailing .rar from archive base before appending .partN.rar
+            for i in range(1, 3):
+                with open(os.path.join(temp_dir, f"archive.part{i}.rar"), "wb") as f_rar:
+                    f_rar.write(b"rarpart")
+            return MagicMock()
+
+        with patch('shutil.which', return_value="/usr/bin/rar"), \
+             patch('subprocess.run', side_effect=mock_run):
+            res = file_splitter.split_large_file(test_file, self.temp_root, self.log_fn, max_split_size=10)
+            self.assertTrue(res.is_split)
+            self.assertEqual(len(res.paths), 3)
+            self.assertEqual(os.path.basename(res.paths[0]), "archive.part1.rar")
+            self.assertEqual(os.path.basename(res.paths[1]), "archive.part2.rar")
+            self.assertEqual(os.path.basename(res.paths[2]), "manifest.txt")
+
+    def test_format_bytes_edge_cases(self):
+        self.assertEqual(file_splitter.format_bytes(-10), "0 Bytes")
+        self.assertEqual(file_splitter.format_bytes(0), "0 Bytes")
+        self.assertEqual(file_splitter.format_bytes(5 * (1024 ** 5)), "5120.0 TB")
 
     def test_split_large_file_rar_timeout_fallback(self):
         test_file = os.path.join(self.temp_root, "large.txt")

@@ -39,12 +39,12 @@ set "REUSE_ENGINE=0"
 
 :: Check if port 5001 is busy
 set "BUSY_PID="
-for /f "tokens=5" %%a in ('netstat -aon ^| findstr :5001 ^| findstr LISTENING') do set "BUSY_PID=%%a"
+for /f "tokens=5" %%a in ('netstat -aon ^| findstr /r ":5001 " ^| findstr LISTENING') do set "BUSY_PID=%%a"
 
 if defined BUSY_PID (
     if exist .watsup_ipc_token (
         set /p TOKEN=<.watsup_ipc_token
-        for /f "delims=" %%i in ('curl -s -H "X-WatsUp-Token: !TOKEN!" -m 3 http://127.0.0.1:5001/api/status 2^>nul') do (
+        for /f "delims=" %%i in ('echo header = "X-WatsUp-Token: !TOKEN!" ^| curl --noproxy 127.0.0.1 -s -K - -m 3 http://127.0.0.1:5001/api/status 2^>nul') do (
             set "RESPONSE=%%i"
         )
         echo !RESPONSE! | findstr /i "status" >nul
@@ -138,7 +138,7 @@ exit /b 1
 for /L %%c in (1,1,10) do (
     set "RESPONSE="
     set /p TOKEN=<.watsup_ipc_token
-    for /f "delims=" %%i in ('curl -s -H "X-WatsUp-Token: !TOKEN!" -m 2 http://127.0.0.1:5001/api/status 2^>nul') do (
+    for /f "delims=" %%i in ('echo header = "X-WatsUp-Token: !TOKEN!" ^| curl --noproxy 127.0.0.1 -s -K - -m 2 http://127.0.0.1:5001/api/status 2^>nul') do (
         set "RESPONSE=%%i"
     )
     echo !RESPONSE! | findstr /i "status" >nul

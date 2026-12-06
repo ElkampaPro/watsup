@@ -10,6 +10,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import urllib.parse
 import os
+import re
 import threading
 import time
 import api_client
@@ -52,6 +53,7 @@ class WatsUpUI:
         self.shutdown_started = False
         self.qr_popup = None
         self.qr_photo = None
+        self.qr_mtime = None
         self.upload_active = False
         self.sending_queue = False
         self.contacts_fetched = False
@@ -338,9 +340,13 @@ class WatsUpUI:
         # Populate table
         for idx, fp in enumerate(self.selected_files):
             file_name = os.path.basename(fp)
-            size_val = os.path.getsize(fp)
+            try:
+                size_val = os.path.getsize(fp)
+                size_str = self.format_bytes(size_val)
+            except OSError:
+                size_val = 0
+                size_str = "Missing"
             total_size += size_val
-            size_str = self.format_bytes(size_val)
 
             # Insert into Treeview
             self.queue_tree.insert("", "end", iid=str(idx), values=(file_name, size_str))
@@ -439,7 +445,10 @@ class WatsUpUI:
     def poll_state_loop(self):
         counter = 0
         while self.polling_active:
-            self.check_engine_status()
+            try:
+                self.check_engine_status()
+            except Exception:
+                pass
             counter += 1
 
             # Fast polling (0.5s) during active upload, slow polling (2s) when idle
@@ -457,15 +466,28 @@ class WatsUpUI:
     def check_engine_status(self):
         status_res = self.make_api_request("/api/status")
 
+        if isinstance(status_res, dict) and status_res.get("status_code") == 401:
+            self.connection_status = "offline"
+            self.contacts_data = {}
+            self.contacts_fetched = False
+            self.groups_synced = False
+            self.last_status = "offline"
+            self.safe_after(0, self.update_status_ui, "AUTH ERROR", "IPC token rejected. Restart the engine or app.", "Offline.TLabel")
+            self.safe_after(0, self.clear_contacts_dropdown)
+            self.safe_after(0, self.close_qr_popup)
+            self.safe_after(0, self.validate_inputs)
+            return
+
         if not status_res.get("offline_flag", False):
             # Engine is online!
             status = status_res.get("status", "disconnected")
             self.connection_status = status
 
             if status == "connected":
-                user_info = status_res.get("userInfo", {})
-                user_id = user_info.get("id", "Session").split(":")[0]
-                user_name = user_info.get("name", "Device")
+                user_info = status_res.get("userInfo") or {}
+                raw_id = user_info.get("id") or "Session"
+                user_id = str(raw_id).split(":")[0]
+                user_name = user_info.get("name") or "Device"
 
                 self.safe_after(0, self.update_status_ui, "CONNECTED", f"Linked Device: +{user_id} ({user_name})", "Online.TLabel")
                 self.safe_after(0, self.close_qr_popup)
@@ -475,14 +497,15 @@ class WatsUpUI:
                     self.safe_after(0, self.setup_default_self_contact, user_id)
 
                 # Check dynamic upload progress
-                upload_progress = status_res.get("uploadProgress", {})
-                is_upload_active = upload_progress.get("active", False)
+                upload_progress = status_res.get("uploadProgress") or {}
+                is_upload_active = bool(upload_progress.get("active", False))
                 if is_upload_active:
-                    percentage = upload_progress.get("percentage", 0)
-                    file_name = upload_progress.get("fileName", "")
-                    bytes_sent = self.format_bytes(upload_progress.get("bytesSent", 0))
-                    total_bytes = self.format_bytes(upload_progress.get("totalBytes", 0))
-                    phase = upload_progress.get("phase", "streaming")
+                    raw_pct = upload_progress.get("percentage", 0)
+                    percentage = raw_pct if isinstance(raw_pct, (int, float)) and raw_pct == raw_pct else 0
+                    file_name = upload_progress.get("fileName") or ""
+                    bytes_sent = self.format_bytes(upload_progress.get("bytesSent") or 0)
+                    total_bytes = self.format_bytes(upload_progress.get("totalBytes") or 0)
+                    phase = upload_progress.get("phase") or "streaming"
 
                     self.upload_active = True
                     if phase == "awaiting_confirmation":
@@ -511,13 +534,14 @@ class WatsUpUI:
                 self.groups_synced = False
                 self.last_status = "connecting"
             else:
-                self.safe_after(0, self.update_status_ui, "PAIRING REQUIRED", "Engine connected. Scan the QR code in the popup.", "Offline.TLabel")
                 self.contacts_fetched = False
                 self.groups_synced = False
                 self.last_status = "disconnected"
                 if status_res.get("qrAvailable", False):
+                    self.safe_after(0, self.update_status_ui, "PAIRING REQUIRED", "Engine connected. Scan the QR code in the popup.", "Offline.TLabel")
                     self.safe_after(0, self.show_qr_popup)
                 else:
+                    self.safe_after(0, self.update_status_ui, "DISCONNECTED", "Reconnecting to WhatsApp...", "Offline.TLabel")
                     self.safe_after(0, self.close_qr_popup)
         else:
             # Engine server is offline entirely
@@ -571,6 +595,8 @@ class WatsUpUI:
         def on_popup_close():
             self.qr_popup.destroy()
             self.qr_popup = None
+            self.qr_photo = None
+            self.qr_mtime = None
 
         self.qr_popup.protocol("WM_DELETE_WINDOW", on_popup_close)
 
@@ -584,12 +610,18 @@ class WatsUpUI:
         qr_img_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qr.png")
         if os.path.exists(qr_img_path):
             try:
+                mtime = os.path.getmtime(qr_img_path)
+                if self.qr_photo is not None and self.qr_mtime == mtime:
+                    return
                 # PhotoImage natively loads standard PNG images perfectly in Python 3.4+
                 self.qr_photo = tk.PhotoImage(file=qr_img_path)
+                self.qr_mtime = mtime
                 self.qr_img_label.config(image=self.qr_photo, text="")
             except Exception as e:
                 self.qr_img_label.config(text="Loading QR image...", image="", foreground="#9ca3af")
         else:
+            self.qr_photo = None
+            self.qr_mtime = None
             self.qr_img_label.config(text="Waiting for QR code...", image="", foreground="#9ca3af")
 
     def close_qr_popup(self):
@@ -597,6 +629,7 @@ class WatsUpUI:
             self.qr_popup.destroy()
             self.qr_popup = None
             self.qr_photo = None
+            self.qr_mtime = None
 
     def clear_contacts_dropdown(self):
         self.recipient_combobox['values'] = []
@@ -746,11 +779,15 @@ class WatsUpUI:
             if recipient in self.contacts_data:
                 target_jid = self.contacts_data[recipient]
             elif recipient.startswith("Manual Entry: +"):
-                target_jid = recipient.replace("Manual Entry: +", "") + "@s.whatsapp.net"
-            else:
-                digits = "".join(filter(str.isdigit, recipient))
-                if digits:
-                    target_jid = digits + "@s.whatsapp.net"
+                manual_digits = "".join(filter(str.isdigit, recipient.replace("Manual Entry: +", "")))
+                if 6 <= len(manual_digits) <= 20:
+                    target_jid = f"{manual_digits}@s.whatsapp.net"
+            elif re.fullmatch(r'\d{5,20}@s\.whatsapp\.net|\d+(?:-\d+)?@g\.us|\d+@lid', recipient):
+                target_jid = recipient
+            elif re.fullmatch(r'\+?[\d\s()\-]+', recipient):
+                digits = re.sub(r'\D', '', recipient)
+                if 6 <= len(digits) <= 20:
+                    target_jid = f"{digits}@s.whatsapp.net"
 
             if not target_jid:
                 self.safe_after(0, self.post_transmission_ui, False, "Invalid recipient selected.")
@@ -829,12 +866,23 @@ class WatsUpUI:
         """
         if not hasattr(self, 'ipc_token') or not self.ipc_token:
             self.load_ipc_token()
-        return api_client.make_api_request(
+        res = api_client.make_api_request(
             path,
             data=data,
             timeout=timeout,
             ipc_token=self.ipc_token
         )
+        if isinstance(res, dict) and res.get("status_code") == 401:
+            old_token = getattr(self, 'ipc_token', None)
+            self.load_ipc_token()
+            if self.ipc_token and self.ipc_token != old_token:
+                res = api_client.make_api_request(
+                    path,
+                    data=data,
+                    timeout=timeout,
+                    ipc_token=self.ipc_token
+                )
+        return res
 
     # ==========================================
     # INTERFACE UTILS
@@ -850,12 +898,7 @@ class WatsUpUI:
         self.safe_after(0, update_log)
 
     def format_bytes(self, bytes_val):
-        if bytes_val == 0:
-            return "0 Bytes"
-        sizes = ["Bytes", "KB", "MB", "GB", "TB"]
-        import math
-        i = int(math.floor(math.log(bytes_val) / math.log(1024)))
-        return f"{round(bytes_val / math.pow(1024, i), 2)} {sizes[i]}"
+        return file_splitter.format_bytes(bytes_val)
 
 if __name__ == "__main__":
     if HAS_DND:

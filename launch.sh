@@ -858,15 +858,21 @@ setup_desktop_shortcuts() {
         echo "Categories=Network;Utility;"
     }
 
-    write_desktop_file > "$desktop_path/watsup.desktop"
-    write_desktop_file > "$menu_path/watsup.desktop"
-    chmod 700 "$desktop_path/watsup.desktop" 2>/dev/null
-    chmod 700 "$menu_path/watsup.desktop" 2>/dev/null
-
-    if command -v gio &> /dev/null; then
-        gio set "$desktop_path/watsup.desktop" "metadata::trusted" yes 2>/dev/null
-        gio set "$menu_path/watsup.desktop" "metadata::trusted" yes 2>/dev/null
-    fi
+    local shortcut_error=0
+    local target
+    for target in "$desktop_path/watsup.desktop" "$menu_path/watsup.desktop"; do
+        if [ -L "$target" ]; then
+            echo "⚠️ Warning: Refusing to overwrite symbolic link desktop shortcut: $target" >&2
+            shortcut_error=1
+            continue
+        fi
+        (umask 077 && write_desktop_file > "$target")
+        chmod 700 "$target" 2>/dev/null
+        if command -v gio &> /dev/null; then
+            gio set "$target" "metadata::trusted" yes 2>/dev/null
+        fi
+    done
+    return $shortcut_error
 }
 
 # 4. Core Execution and Process Management
@@ -970,6 +976,15 @@ cleanup_pid_file() {
     return 0
 }
 
+query_engine_status() {
+    local token="$1"
+    local timeout_sec="${2:-3}"
+    if [[ ! "$token" =~ ^[a-fA-F0-9]{64}$ ]]; then
+        return 1
+    fi
+    printf 'header = "X-WatsUp-Token: %s"\n' "$token" | "$CURL_CMD" --noproxy 127.0.0.1 -s -K - -m "$timeout_sec" "http://127.0.0.1:${PORT}/api/status"
+}
+
 run_launcher() {
     local log_file="${WATSUP_LOG_PATH:-engine.log}"
 
@@ -979,10 +994,10 @@ run_launcher() {
 
     # Check port occupancy
     if lsof -Pi :$PORT -sTCP:LISTEN -t >/dev/null ; then
-        BUSY_PID=$(lsof -t -i:$PORT)
+        BUSY_PID=$(lsof -Pi :$PORT -sTCP:LISTEN -t | head -n 1)
         if [ -f ".watsup_ipc_token" ]; then
             TOKEN=$(cat .watsup_ipc_token)
-            RESPONSE=$(curl -s -H "X-WatsUp-Token: $TOKEN" -m 3 http://127.0.0.1:5001/api/status)
+            RESPONSE=$(query_engine_status "$TOKEN" 3)
             if echo "$RESPONSE" | grep -q '"status"' ; then
                 echo "✅ WatsUp Engine is already running on port $PORT."
                 REUSE_ENGINE=true
@@ -1030,7 +1045,7 @@ run_launcher() {
         HEALTHY=false
         TOKEN=$(cat .watsup_ipc_token)
         while [ $COUNTER -lt 10 ]; do
-            RESPONSE=$(curl -s -H "X-WatsUp-Token: $TOKEN" -m 2 http://127.0.0.1:5001/api/status)
+            RESPONSE=$(query_engine_status "$TOKEN" 2)
             if echo "$RESPONSE" | grep -q '"status"' ; then
                 HEALTHY=true
                 break
@@ -1048,12 +1063,17 @@ run_launcher() {
     fi
 
     # Apply safe permissions
-    if [ -f ".watsup_ipc_token" ]; then
+    if [ -f ".watsup_ipc_token" ] && [ ! -L ".watsup_ipc_token" ]; then
         chmod 600 ".watsup_ipc_token" 2>/dev/null
     fi
-    if [ -d "auth_info_baileys" ]; then
+    if [ -d "auth_info_baileys" ] && [ ! -L "auth_info_baileys" ]; then
         chmod 700 "auth_info_baileys" 2>/dev/null
-        chmod 600 auth_info_baileys/* 2>/dev/null
+        local auth_item
+        for auth_item in auth_info_baileys/*; do
+            if [ -f "$auth_item" ] && [ ! -L "$auth_item" ]; then
+                chmod 600 "$auth_item" 2>/dev/null
+            fi
+        done
     fi
 
     echo ""

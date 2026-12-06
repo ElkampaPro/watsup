@@ -67,7 +67,9 @@ class ProgressStream extends Transform {
 
     _transform(chunk, encoding, callback) {
         this.bytesRead += chunk.length;
-        const percentage = Math.min(Math.round((this.bytesRead / this.totalBytes) * 100), 99); // Cap at 99% until socket resolves
+        const percentage = this.totalBytes > 0
+            ? Math.min(Math.round((this.bytesRead / this.totalBytes) * 100), 99) // Cap at 99% until socket resolves
+            : 99;
         this.onProgress(this.bytesRead, this.totalBytes, percentage);
         this.push(chunk);
         callback();
@@ -189,6 +191,57 @@ function enforceSecurePermissions(directory = authDir) {
     secureFs.enforceSecurePermissions(directory, { extraFiles });
 }
 
+function normalizeForCompare(targetPath) {
+    let resolved;
+    try {
+        resolved = fs.realpathSync(targetPath);
+    } catch (err) {
+        resolved = path.resolve(targetPath);
+    }
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isProtectedInternalPath(candidateRealPath, config = {}) {
+    if (typeof candidateRealPath !== 'string' || !candidateRealPath.trim()) {
+        return false;
+    }
+    const normalizedCandidate = normalizeForCompare(candidateRealPath);
+
+    const protectedDirs = [authDir];
+    if (config.authDir) {
+        protectedDirs.push(config.authDir);
+    }
+    for (const dirPath of protectedDirs) {
+        const normalizedDir = normalizeForCompare(dirPath);
+        const dirPrefix = normalizedDir.endsWith(path.sep) ? normalizedDir : `${normalizedDir}${path.sep}`;
+        if (normalizedCandidate === normalizedDir || normalizedCandidate.startsWith(dirPrefix)) {
+            return true;
+        }
+    }
+
+    const protectedFiles = [
+        tokenPath,
+        cachePath,
+        path.join(__dirname, 'qr.png'),
+        path.join(__dirname, 'engine.log'),
+        path.join(__dirname, 'engine.log.1'),
+        path.join(__dirname, 'ui_error.log'),
+        path.join(__dirname, '.watsup_engine.pid'),
+        path.join(__dirname, 'engine_out.log'),
+        path.join(__dirname, 'engine_err.log')
+    ];
+    if (config.tokenPath) protectedFiles.push(config.tokenPath);
+    if (config.cachePath) protectedFiles.push(config.cachePath);
+
+    for (const filePath of protectedFiles) {
+        if (normalizedCandidate === normalizeForCompare(filePath)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 const FALLBACK_WA_VERSION = [2, 3000, 1057592915];
 const VERSION_FETCH_TIMEOUT_MS = 10000;
 const RECONNECT_BASE_DELAY_MS = 3000;
@@ -196,6 +249,7 @@ const RECONNECT_MAX_DELAY_MS = 30000;
 
 let consecutiveDisconnects = 0;
 let reconnectTimer = null;
+let isShuttingDown = false;
 
 function isValidVersionTuple(version) {
     return Array.isArray(version) && version.length === 3 && version.every((part) => Number.isInteger(part) && part >= 0);
@@ -245,12 +299,18 @@ async function resolveWhatsAppVersion(deps = {}) {
 }
 
 function scheduleReconnect(delayMs) {
+    if (isShuttingDown) {
+        return;
+    }
     if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
     }
     reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
+        if (isShuttingDown) {
+            return;
+        }
         connectToWhatsApp().catch((err) => {
             connectionState.status = 'disconnected';
             connectionState.userInfo = null;
@@ -376,11 +436,11 @@ async function connectToWhatsApp() {
             consecutiveDisconnects = 0;
             console.log('\n======================================================================');
             console.log('🎉 WHATSAPP CONNECTION SUCCESSFULLY ESTABLISHED!');
-            const rawNumber = sock.user.id.split(':')[0];
+            const rawNumber = (sock?.user?.id || '').split(':')[0];
             const maskedNumber = rawNumber.length > 4
                 ? rawNumber.slice(0, 3) + '***' + rawNumber.slice(-2)
                 : '***';
-            console.log(`Linked User: +${maskedNumber} (${sock.user.name || 'Device'})`);
+            console.log(`Linked User: +${maskedNumber} (${sock?.user?.name || 'Device'})`);
             console.log('======================================================================\n');
 
             connectionState.status = 'connected';
@@ -537,6 +597,7 @@ function createApp(config = {}) {
     const activeCachePath = config.cachePath || cachePath;
     const syncGroups = config.fetchGroupsList || (() => fetchGroupsList(activeContacts, activeCachePath));
     const clearAuth = config.deleteAuthFolder || deleteAuthFolder;
+    const onLogout = typeof config.onLogout === 'function' ? config.onLogout : null;
 
     if (!TOKEN_PATTERN.test(activeToken)) {
         throw new Error('IPC token must be a 64-character hexadecimal string.');
@@ -571,7 +632,7 @@ function createApp(config = {}) {
         list.sort((a, b) => a.name.localeCompare(b.name));
 
         const currentSock = getActiveSock();
-        if (currentSock && currentSock.user && currentSock.user.id) {
+        if (currentSock && currentSock.user && typeof currentSock.user.id === 'string') {
             const myNumber = currentSock.user.id.split(':')[0];
             list.unshift({
                 id: `${myNumber}@s.whatsapp.net`,
@@ -590,17 +651,20 @@ function createApp(config = {}) {
             }
             clearAuth();
             Object.assign(activeState, { status: 'disconnected', userInfo: null, qrAvailable: false, groupsSynced: false });
+            if (onLogout) onLogout();
             res.json({ success: true, message: 'Logged out successfully.' });
         } catch (err) {
             console.error('[Server] Error handling clean logout:', err);
             clearAuth();
             Object.assign(activeState, { status: 'disconnected', userInfo: null, qrAvailable: false, groupsSynced: false });
+            if (onLogout) onLogout();
             res.json({ success: true, message: 'Forced session wipe completed.' });
         }
     });
 
     app.post('/api/send', async (req, res) => {
         let fileStream = null;
+        let progressStream = null;
         let lockAcquired = false;
         try {
             const { filePath, recipient } = req.body || {};
@@ -611,13 +675,33 @@ function createApp(config = {}) {
             if (typeof recipient !== 'string' || !recipient.trim()) {
                 return res.status(400).json({ success: false, error: 'recipient JID parameter must be a non-empty string.' });
             }
-            if (!fs.existsSync(filePath)) {
+
+            let fileStats;
+            try {
+                fileStats = fs.lstatSync(filePath);
+            } catch (statErr) {
                 return res.status(400).json({ success: false, error: `Local file not found at location: ${filePath}` });
             }
 
-            const fileStats = fs.statSync(filePath);
+            if (fileStats.isSymbolicLink()) {
+                return res.status(400).json({ success: false, error: 'Symbolic links are not allowed for file transmission.' });
+            }
             if (!fileStats.isFile()) {
                 return res.status(400).json({ success: false, error: 'Provided path is not a regular file.' });
+            }
+            if (fileStats.size === 0) {
+                return res.status(400).json({ success: false, error: 'Cannot transmit an empty (0-byte) file.' });
+            }
+
+            let resolvedFilePath;
+            try {
+                resolvedFilePath = fs.realpathSync(filePath);
+            } catch (resolveErr) {
+                return res.status(400).json({ success: false, error: `Local file not found at location: ${filePath}` });
+            }
+
+            if (isProtectedInternalPath(resolvedFilePath, { authDir: config.authDir, tokenPath: config.tokenPath, cachePath: config.cachePath })) {
+                return res.status(403).json({ success: false, error: 'Forbidden: Refusing to transmit internal engine security files.' });
             }
 
             const jid = formatJid(recipient);
@@ -637,7 +721,7 @@ function createApp(config = {}) {
             lockAcquired = true;
 
             const startTime = Date.now();
-            const fileName = path.basename(filePath);
+            const fileName = path.basename(resolvedFilePath);
             const totalBytes = fileStats.size;
             Object.assign(uploadProgress, {
                 active: true,
@@ -650,8 +734,8 @@ function createApp(config = {}) {
             });
 
             let lastLoggedPercent = -1;
-            fileStream = fs.createReadStream(filePath, { highWaterMark: 1024 * 1024 });
-            const progressStream = fileStream.pipe(new ProgressStream(totalBytes, (bytesRead, total, percentage) => {
+            fileStream = fs.createReadStream(resolvedFilePath, { highWaterMark: 1024 * 1024 });
+            progressStream = new ProgressStream(totalBytes, (bytesRead, total, percentage) => {
                 uploadProgress.bytesSent = bytesRead;
                 uploadProgress.percentage = percentage;
 
@@ -664,11 +748,17 @@ function createApp(config = {}) {
                     console.log(`[Pipeline] Streamed ${rounded}% (${(bytesRead / (1024 * 1024)).toFixed(2)} MB / ${(total / (1024 * 1024)).toFixed(2)} MB)`);
                     lastLoggedPercent = rounded;
                 }
-            }));
+            });
+            fileStream.on('error', (streamErr) => {
+                if (progressStream && !progressStream.destroyed) {
+                    progressStream.destroy(streamErr);
+                }
+            });
+            fileStream.pipe(progressStream);
 
             await currentSock.sendMessage(jid, {
                 document: { stream: progressStream },
-                mimetype: getMimeType(filePath),
+                mimetype: getMimeType(resolvedFilePath),
                 fileName
             });
 
@@ -687,11 +777,20 @@ function createApp(config = {}) {
             if (fileStream) {
                 try { fileStream.destroy(); } catch (cleanupErr) {}
             }
+            if (progressStream) {
+                try { progressStream.destroy(); } catch (cleanupErr) {}
+            }
             console.error('[Pipeline] High-performance transfer failed:', formatErrorBriefly(err));
             uploadProgress.phase = 'failed';
             uploadProgress.error = formatErrorBriefly(err);
             res.status(500).json({ success: false, error: 'Transmission failed: Internal server error' });
         } finally {
+            if (fileStream && !fileStream.destroyed) {
+                try { fileStream.destroy(); } catch (cleanupErr) {}
+            }
+            if (progressStream && !progressStream.destroyed) {
+                try { progressStream.destroy(); } catch (cleanupErr) {}
+            }
             if (lockAcquired) {
                 sendInProgress = false;
                 uploadProgress.active = false;
@@ -711,6 +810,7 @@ function createApp(config = {}) {
 }
 
 function startEngine() {
+    isShuttingDown = false;
     process.on('unhandledRejection', (reason, promise) => {
         handleBackgroundError(reason);
     });
@@ -732,7 +832,11 @@ function startEngine() {
     const app = createApp({
         ipcToken: token,
         connectionState,
-        getSock: () => sock
+        getSock: () => sock,
+        onLogout: () => {
+            consecutiveDisconnects = 0;
+            scheduleReconnect(RECONNECT_BASE_DELAY_MS);
+        }
     });
 
     const server = app.listen(PORT, '127.0.0.1', () => {
@@ -742,6 +846,30 @@ function startEngine() {
         console.log(` Strictly locked to loopback (local loop only)`);
         console.log(`===========================================================`);
     });
+
+    const gracefulShutdown = (signal) => {
+        if (isShuttingDown) return;
+        isShuttingDown = true;
+        console.log(`[Engine] Received ${signal}. Shutting down cleanly...`);
+        if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+        }
+        if (sock && typeof sock.end === 'function') {
+            try { sock.end(); } catch (e) {}
+        }
+        const failsafe = setTimeout(() => process.exit(0), 3000);
+        if (typeof failsafe.unref === 'function') {
+            failsafe.unref();
+        }
+        server.close(() => {
+            clearTimeout(failsafe);
+            process.exit(0);
+        });
+    };
+
+    process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+    process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 
     connectToWhatsApp().catch((err) => {
         connectionState.status = 'disconnected';
@@ -770,6 +898,7 @@ module.exports = {
     secureAtomicWriteJson,
     writeQrSecurely,
     enforceSecurePermissions,
+    isProtectedInternalPath,
     fetchGroupsList,
     resolveWhatsAppVersion,
     getReconnectDelayMs,

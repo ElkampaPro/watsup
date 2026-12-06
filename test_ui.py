@@ -799,5 +799,127 @@ class TestCharacterization(unittest.TestCase):
         self.assertTrue(hasattr(self.ui, 'split_large_file'))
         self.assertTrue(hasattr(self.ui, 'transmission_worker'))
 
+class TestUiHardening(unittest.TestCase):
+    def setUp(self):
+        self.root = DummyTk()
+        with patch.object(WatsUpUI, 'setup_styles'), \
+             patch.object(WatsUpUI, 'create_widgets'), \
+             patch.object(WatsUpUI, 'start_background_polling'), \
+             patch.object(WatsUpUI, 'log_message'):
+            self.ui = WatsUpUI(self.root)
+        self.ui.log_message = MagicMock()
+        self.ui.update_status_ui = MagicMock()
+        self.ui.update_progress_ui = MagicMock()
+        self.ui.clear_contacts_dropdown = MagicMock()
+        self.ui.show_qr_popup = MagicMock()
+        self.ui.close_qr_popup = MagicMock()
+        self.ui.validate_inputs = MagicMock()
+        self.ui.setup_default_self_contact = MagicMock()
+        self.ui.refresh_queue_table = MagicMock()
+        self.ui.post_transmission_ui = MagicMock()
+
+    def test_make_api_request_reloads_token_on_401(self):
+        self.ui.ipc_token = "old_" + "a" * 60
+        new_token = "b" * 64
+
+        def fake_load():
+            self.ui.ipc_token = new_token
+
+        self.ui.load_ipc_token = MagicMock(side_effect=fake_load)
+        with patch("api_client.make_api_request", side_effect=[
+            {"success": False, "status_code": 401, "error": "Unauthorized"},
+            {"status": "connected"}
+        ]) as mock_req:
+            res = self.ui.make_api_request("/api/status")
+            self.assertEqual(res, {"status": "connected"})
+            self.assertEqual(mock_req.call_count, 2)
+            self.assertEqual(mock_req.call_args_list[1][1]["ipc_token"], new_token)
+
+    def test_check_engine_status_handles_null_userinfo_and_401_and_disconnected(self):
+        # 1. HTTP 401 -> AUTH ERROR
+        self.ui.make_api_request = MagicMock(return_value={"status_code": 401, "error": "Unauthorized"})
+        self.ui.check_engine_status()
+        self.ui.update_status_ui.assert_called_with("AUTH ERROR", "IPC token rejected. Restart the engine or app.", "Offline.TLabel")
+
+        # 2. userInfo: None -> safe fallback without AttributeError
+        self.ui.update_status_ui.reset_mock()
+        self.ui.make_api_request = MagicMock(return_value={
+            "status": "connected",
+            "userInfo": None,
+            "uploadProgress": None,
+            "groupsSynced": True
+        })
+        with patch("threading.Thread") as mock_thread:
+            self.ui.check_engine_status()
+            mock_thread.assert_called()
+        self.ui.update_status_ui.assert_called_with("CONNECTED", "Linked Device: +Session (Device)", "Online.TLabel")
+
+        # 3. disconnected with qrAvailable=False -> DISCONNECTED
+        self.ui.update_status_ui.reset_mock()
+        self.ui.close_qr_popup.reset_mock()
+        self.ui.make_api_request = MagicMock(return_value={"status": "disconnected", "qrAvailable": False})
+        self.ui.check_engine_status()
+        self.ui.update_status_ui.assert_called_with("DISCONNECTED", "Reconnecting to WhatsApp...", "Offline.TLabel")
+        self.ui.close_qr_popup.assert_called_once()
+
+        # 4. disconnected with qrAvailable=True -> PAIRING REQUIRED
+        self.ui.update_status_ui.reset_mock()
+        self.ui.show_qr_popup.reset_mock()
+        self.ui.make_api_request = MagicMock(return_value={"status": "disconnected", "qrAvailable": True})
+        self.ui.check_engine_status()
+        self.ui.update_status_ui.assert_called_with("PAIRING REQUIRED", "Engine connected. Scan the QR code in the popup.", "Offline.TLabel")
+        self.ui.show_qr_popup.assert_called_once()
+
+    def test_refresh_queue_table_handles_missing_file(self):
+        self.ui.queue_tree = MagicMock()
+        self.ui.queue_tree.get_children.return_value = []
+        self.ui.file_details_label = MagicMock()
+        self.ui.remove_btn = MagicMock()
+        self.ui.selected_files = ["/nonexistent/path/missing_video.mp4"]
+
+        WatsUpUI.refresh_queue_table(self.ui)
+        self.ui.queue_tree.insert.assert_called_once_with("", "end", iid="0", values=("missing_video.mp4", "Missing"))
+
+    def test_transmission_worker_preserves_group_jid_and_rejects_invalid_recipient(self):
+        self.ui.selected_files = ["/path/to/file1.txt"]
+        self.ui.split_large_file = MagicMock(side_effect=lambda f: ([f], False))
+        self.ui.make_api_request = MagicMock(return_value={"success": True})
+
+        with patch("os.path.exists", return_value=True):
+            self.ui.transmission_worker("12036320293029@g.us")
+            self.assertEqual(self.ui.make_api_request.call_args[1]["data"]["recipient"], "12036320293029@g.us")
+
+            self.ui.make_api_request.reset_mock()
+            self.ui.post_transmission_ui.reset_mock()
+            self.ui.transmission_worker("John 2")
+            self.ui.make_api_request.assert_not_called()
+            self.ui.post_transmission_ui.assert_called_with(False, "Invalid recipient selected.")
+
+    def test_update_qr_popup_caches_by_mtime(self):
+        import ui as ui_module
+        temp_dir = tempfile.mkdtemp()
+        try:
+            qr_file = os.path.join(temp_dir, "qr.png")
+            with open(qr_file, "wb") as f:
+                f.write(b"fake_png")
+
+            self.ui.qr_popup = MagicMock()
+            self.ui.qr_img_label = MagicMock()
+            fake_ui_file = os.path.join(temp_dir, "ui.py")
+
+            with patch.object(ui_module, "__file__", fake_ui_file), \
+                 patch("os.path.getmtime", side_effect=[100.0, 100.0, 200.0]), \
+                 patch("tkinter.PhotoImage", side_effect=["img1", "img2"]) as mock_photo:
+                self.ui.update_qr_popup()
+                self.ui.update_qr_popup()
+                self.assertEqual(mock_photo.call_count, 1)
+                self.assertEqual(self.ui.qr_mtime, 100.0)
+
+                self.ui.update_qr_popup()
+                self.assertEqual(mock_photo.call_count, 2)
+                self.assertEqual(self.ui.qr_mtime, 200.0)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
 if __name__ == '__main__':
     unittest.main()

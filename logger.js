@@ -14,7 +14,24 @@ function formatErrorBriefly(err) {
     return brief;
 }
 
-function sanitizePayload(val, depth = 0) {
+const SENSITIVE_PAYLOAD_KEYS = new Set([
+    'token',
+    'ipctoken',
+    'qr',
+    'key',
+    'session',
+    'raw',
+    'content',
+    'authorization',
+    'cookie',
+    'secret',
+    'password',
+    'creds',
+    'privatekey',
+    'x-watsup-token'
+]);
+
+function sanitizePayload(val, depth = 0, seen = new WeakSet()) {
     if (depth > 4) return '[REDACTED_MAX_DEPTH]';
     if (val === null || val === undefined) return val;
 
@@ -22,34 +39,43 @@ function sanitizePayload(val, depth = 0) {
         return '[REDACTED_BUFFER]';
     }
 
-    if (Array.isArray(val)) {
-        return val.map(item => sanitizePayload(item, depth + 1));
-    }
-
-    if (val instanceof Error) {
-        const sanitizedErr = {
-            name: val.name,
-            message: sanitizePayload(val.message, depth + 1),
-            statusCode: val.statusCode || (val.output && val.output.statusCode)
-        };
-        if (val.code) sanitizedErr.code = val.code;
-        return sanitizedErr;
-    }
-
     if (typeof val === 'object') {
-        if (val.type === 'Buffer' && Array.isArray(val.data)) {
-            return '[REDACTED_BUFFER]';
+        if (seen.has(val)) {
+            return '[REDACTED_CIRCULAR]';
         }
-        const sanitized = {};
-        for (const k of Object.keys(val)) {
-            const kl = k.toLowerCase();
-            if (kl === 'token' || kl === 'ipctoken' || kl === 'qr' || kl === 'key' || kl === 'session' || kl === 'raw' || kl === 'content') {
-                sanitized[k] = `[REDACTED_${k.toUpperCase()}]`;
-            } else {
-                sanitized[k] = sanitizePayload(val[k], depth + 1);
+        seen.add(val);
+        try {
+            if (Array.isArray(val)) {
+                return val.map(item => sanitizePayload(item, depth + 1, seen));
             }
+
+            if (val instanceof Error) {
+                const sanitizedErr = {
+                    name: val.name,
+                    message: sanitizePayload(val.message, depth + 1, seen),
+                    statusCode: val.statusCode || (val.output && val.output.statusCode)
+                };
+                if (val.code) sanitizedErr.code = val.code;
+                return sanitizedErr;
+            }
+
+            if (val.type === 'Buffer' && Array.isArray(val.data)) {
+                return '[REDACTED_BUFFER]';
+            }
+
+            const sanitized = {};
+            for (const k of Object.keys(val)) {
+                const kl = k.toLowerCase();
+                if (SENSITIVE_PAYLOAD_KEYS.has(kl)) {
+                    sanitized[k] = `[REDACTED_${k.toUpperCase()}]`;
+                } else {
+                    sanitized[k] = sanitizePayload(val[k], depth + 1, seen);
+                }
+            }
+            return sanitized;
+        } finally {
+            seen.delete(val);
         }
-        return sanitized;
     }
 
     if (typeof val === 'string') {
