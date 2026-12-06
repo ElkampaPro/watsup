@@ -15,6 +15,9 @@ const {
     writeQrSecurely,
     enforceSecurePermissions,
     fetchGroupsList,
+    resolveWhatsAppVersion,
+    getReconnectDelayMs,
+    FALLBACK_WA_VERSION,
     createSanitizedLogger,
     formatErrorBriefly,
     sanitizePayload,
@@ -959,4 +962,104 @@ test('waitUntil awaits async predicates and throws on timeout', async () => {
         }
     }
     assert.ok(timedOut, 'Should throw a timeout error if predicate never returns true');
+});
+
+test('resolveWhatsAppVersion prefers live WA Web version when isLatest is true', async () => {
+    const mockLogger = { log() {}, warn() {}, error() {} };
+    let waWebCalledWith = null;
+    let baileysCalled = false;
+
+    const result = await resolveWhatsAppVersion({
+        fetchWaWeb: async (opts) => {
+            waWebCalledWith = opts;
+            return { version: [2, 3000, 1057592915], isLatest: true };
+        },
+        fetchBaileys: async () => {
+            baileysCalled = true;
+            return { version: [2, 3000, 1023223821], isLatest: true };
+        },
+        logger: mockLogger
+    });
+
+    assert.deepEqual(waWebCalledWith, { timeout: 10000 });
+    assert.equal(baileysCalled, false);
+    assert.deepEqual(result, {
+        version: [2, 3000, 1057592915],
+        isLatest: true,
+        source: 'wa-web'
+    });
+});
+
+test('resolveWhatsAppVersion falls back to fetchLatestBaileysVersion when WA Web fetch returns isLatest false or throws', async () => {
+    const mockLogger = { log() {}, warn() {}, error() {} };
+
+    const resultFromStale = await resolveWhatsAppVersion({
+        fetchWaWeb: async () => ({
+            version: [2, 3000, 1023223821],
+            isLatest: false,
+            error: new Error('blocked')
+        }),
+        fetchBaileys: async () => ({
+            version: [2, 3000, 1057599999],
+            isLatest: true
+        }),
+        logger: mockLogger
+    });
+
+    assert.deepEqual(resultFromStale, {
+        version: [2, 3000, 1057599999],
+        isLatest: true,
+        source: 'baileys'
+    });
+
+    const resultFromThrow = await resolveWhatsAppVersion({
+        fetchWaWeb: async () => {
+            throw new Error('network error');
+        },
+        fetchBaileys: async () => ({
+            version: [2, 3000, 1057598888],
+            isLatest: true
+        }),
+        logger: mockLogger
+    });
+
+    assert.deepEqual(resultFromThrow, {
+        version: [2, 3000, 1057598888],
+        isLatest: true,
+        source: 'baileys'
+    });
+});
+
+test('resolveWhatsAppVersion ignores stale isLatest false results and uses updated fallback tuple', async () => {
+    const mockLogger = { log() {}, warn() {}, error() {} };
+
+    const result = await resolveWhatsAppVersion({
+        fetchWaWeb: async () => {
+            throw new Error('ECONNRESET');
+        },
+        fetchBaileys: async () => ({
+            version: [2, 3000, 1023223821],
+            isLatest: false,
+            error: new Error('404')
+        }),
+        logger: mockLogger
+    });
+
+    assert.deepEqual(result, {
+        version: FALLBACK_WA_VERSION,
+        isLatest: false,
+        source: 'fallback'
+    });
+});
+
+test('getReconnectDelayMs applies capped exponential backoff', () => {
+    assert.equal(getReconnectDelayMs(0), 3000);
+    assert.equal(getReconnectDelayMs(1), 6000);
+    assert.equal(getReconnectDelayMs(2), 12000);
+    assert.equal(getReconnectDelayMs(3), 24000);
+    assert.equal(getReconnectDelayMs(4), 30000);
+    assert.equal(getReconnectDelayMs(10), 30000);
+    assert.equal(getReconnectDelayMs(-5), 3000);
+    assert.equal(getReconnectDelayMs(NaN), 3000);
+    assert.equal(getReconnectDelayMs('invalid'), 3000);
 });
