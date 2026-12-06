@@ -813,8 +813,42 @@ install_prerequisites() {
 }
 
 # 2. Node Dependencies installation
+get_lockfile_hash() {
+    local lock_file="${1:-package-lock.json}"
+    if [ ! -f "$lock_file" ]; then
+        return 1
+    fi
+    if command -v sha256sum &>/dev/null; then
+        sha256sum "$lock_file" 2>/dev/null | awk '{print $1}'
+    elif command -v shasum &>/dev/null; then
+        shasum -a 256 "$lock_file" 2>/dev/null | awk '{print $1}'
+    else
+        cksum "$lock_file" 2>/dev/null | awk '{print $1 "-" $2}'
+    fi
+}
+
 install_node_modules() {
+    local stamp_file="node_modules/.watsup_lock.sha256"
+    local current_hash=""
+    local need_install=false
+
+    if [ -f "package-lock.json" ] && [ -s "package-lock.json" ]; then
+        current_hash=$(get_lockfile_hash "package-lock.json")
+    fi
+
     if [ ! -d "node_modules" ] || [ ! -d "node_modules/express" ]; then
+        need_install=true
+    elif [ -f "package-lock.json" ] && [ -s "package-lock.json" ]; then
+        if [ -f "$stamp_file" ]; then
+            if [ "$(cat "$stamp_file" 2>/dev/null)" != "$current_hash" ]; then
+                need_install=true
+            fi
+        elif [ -f "node_modules/.package-lock.json" ] && [ "package-lock.json" -nt "node_modules/.package-lock.json" ]; then
+            need_install=true
+        fi
+    fi
+
+    if [ "$need_install" = "true" ]; then
         if [ ! -f "package-lock.json" ]; then
             echo "❌ Error: 'package-lock.json' is missing. Cannot perform secure package installation."
             exit 1
@@ -825,8 +859,13 @@ install_node_modules() {
             echo "❌ Error: Failed to install Node.js dependencies."
             exit 1
         fi
+        if [ -d "node_modules" ] && [ -n "$current_hash" ]; then
+            printf '%s\n' "$current_hash" > "$stamp_file" 2>/dev/null
+        fi
         echo "✅ Application packages installed successfully!"
         echo "----------------------------------------------------------"
+    elif [ -d "node_modules" ] && [ -f "package-lock.json" ] && [ -s "package-lock.json" ] && [ ! -f "$stamp_file" ] && [ -n "$current_hash" ]; then
+        printf '%s\n' "$current_hash" > "$stamp_file" 2>/dev/null
     fi
 }
 
@@ -985,12 +1024,46 @@ query_engine_status() {
     printf 'header = "X-WatsUp-Token: %s"\n' "$token" | "$CURL_CMD" --noproxy 127.0.0.1 -s -K - -m "$timeout_sec" "http://127.0.0.1:${PORT}/api/status"
 }
 
+configure_safe_tmpdir() {
+    local current_tmp="${TMPDIR:-/tmp}"
+    if [ ! -d "$current_tmp" ]; then
+        current_tmp="/tmp"
+    fi
+
+    local tmp_free_kb
+    local app_free_kb
+    tmp_free_kb=$(df -Pk "$current_tmp" 2>/dev/null | awk 'NR==2 {print $4}')
+    app_free_kb=$(df -Pk "$APP_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
+
+    if [[ "$tmp_free_kb" =~ ^[0-9]+$ ]] && [[ "$app_free_kb" =~ ^[0-9]+$ ]]; then
+        if [ "$tmp_free_kb" -lt 2500000 ] && [ "$app_free_kb" -gt "$tmp_free_kb" ]; then
+            local safe_tmp="$APP_DIR/.watsup_tmp"
+            if [ -L "$safe_tmp" ]; then
+                echo "⚠️ Warning: Refusing to use symbolic link temp directory: $safe_tmp" >&2
+                return 1
+            fi
+            mkdir -p "$safe_tmp"
+            chmod 700 "$safe_tmp" 2>/dev/null
+            local tmp_entry
+            for tmp_entry in "$safe_tmp"/*; do
+                if [ -f "$tmp_entry" ] && [ ! -L "$tmp_entry" ]; then
+                    rm -f "$tmp_entry" 2>/dev/null
+                fi
+            done
+            export TMPDIR="$safe_tmp"
+            echo "ℹ️ Notice: Low space on '${current_tmp}' (${tmp_free_kb} KB free). Routed TMPDIR to '$safe_tmp'."
+        fi
+    fi
+    return 0
+}
+
 run_launcher() {
     local log_file="${WATSUP_LOG_PATH:-engine.log}"
 
     install_prerequisites
     install_node_modules
     setup_desktop_shortcuts
+    configure_safe_tmpdir
 
     # Check port occupancy
     if lsof -Pi :$PORT -sTCP:LISTEN -t >/dev/null ; then

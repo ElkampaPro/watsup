@@ -1,10 +1,13 @@
-import unittest
-from unittest.mock import MagicMock, patch
+import errno
 import os
 import shutil
-import tempfile
-import sys
 import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from collections import namedtuple
+from unittest.mock import MagicMock, patch
 import file_splitter
 
 class TestFileSplitter(unittest.TestCase):
@@ -174,6 +177,61 @@ class TestFileSplitter(unittest.TestCase):
             self.assertTrue(res.is_split)
             self.assertEqual(len(res.paths), 4)
             self.assertTrue(res.paths[0].endswith(".part001"))
+
+    def test_split_large_file_insufficient_disk_space_raises_enospc(self):
+        test_file = os.path.join(self.temp_root, "large.bin")
+        with open(test_file, "wb") as f:
+            f.write(b"x" * 25)
+
+        DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+        with patch("shutil.disk_usage", return_value=DiskUsage(total=1000, used=990, free=10)):
+            with self.assertRaises(OSError) as ctx:
+                file_splitter.split_large_file(test_file, self.temp_root, self.log_fn, max_split_size=10)
+            self.assertEqual(ctx.exception.errno, errno.ENOSPC)
+        leftover = [d for d in os.listdir(self.temp_root) if d.startswith("watsup_temp_split_")]
+        self.assertEqual(leftover, [])
+
+    def test_cleanup_orphaned_temp_dirs_removes_only_matching_non_symlink_dirs(self):
+        orphan_dir = os.path.join(self.temp_root, "watsup_temp_split_orphan1")
+        other_dir = os.path.join(self.temp_root, "user_downloads")
+        matching_file = os.path.join(self.temp_root, "watsup_temp_split_not_a_dir")
+        os.makedirs(orphan_dir)
+        os.makedirs(other_dir)
+        with open(matching_file, "w") as f:
+            f.write("keep")
+
+        cleaned = file_splitter.cleanup_orphaned_temp_dirs(self.temp_root, self.log_fn)
+        self.assertEqual(cleaned, 1)
+        self.assertFalse(os.path.exists(orphan_dir))
+        self.assertTrue(os.path.exists(other_dir))
+        self.assertTrue(os.path.exists(matching_file))
+
+    def test_split_large_file_cancel_event_aborts_and_cleans_temp_dir(self):
+        test_file = os.path.join(self.temp_root, "large_cancel.bin")
+        with open(test_file, "wb") as f:
+            f.write(b"x" * 25)
+
+        cancel_event = threading.Event()
+        original_open = open
+
+        def cancelling_open(file, mode="r", *args, **kwargs):
+            handle = original_open(file, mode, *args, **kwargs)
+            if "w" in mode and "watsup_temp_split_" in file:
+                cancel_event.set()
+            return handle
+
+        with patch("shutil.which", return_value=None), \
+             patch("builtins.open", side_effect=cancelling_open):
+            with self.assertRaises(RuntimeError):
+                file_splitter.split_large_file(
+                    test_file,
+                    self.temp_root,
+                    self.log_fn,
+                    max_split_size=10,
+                    cancel_event=cancel_event
+                )
+        leftover = [d for d in os.listdir(self.temp_root) if d.startswith("watsup_temp_split_")]
+        self.assertEqual(leftover, [])
 
     def test_import_safety(self):
         temp_dir = tempfile.mkdtemp()

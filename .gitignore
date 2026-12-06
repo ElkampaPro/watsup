@@ -14,3 +14,4 @@ __pycache__/
 engine_out.log
 engine_err.log
 .tkinterdnd2_attempted
+.watsup_tmp/

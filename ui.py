@@ -61,6 +61,7 @@ class WatsUpUI:
         self.last_status = "offline"
         self.fetching_contacts = False
         self.current_temp_dir = None
+        self.cancel_event = threading.Event()
 
         # Custom TTK styles
         self.setup_styles()
@@ -149,9 +150,20 @@ class WatsUpUI:
         inner_status = tk.Frame(status_card, background=self.card_color)
         inner_status.pack(fill="x", padx=15, pady=15)
 
+        inner_status.grid_columnconfigure(2, weight=1)
+
         ttk.Label(inner_status, text="WhatsApp Session Status:", style="Title.TLabel").grid(row=0, column=0, sticky="w")
         self.status_val_label = ttk.Label(inner_status, text="ENGINE OFFLINE", style="Offline.TLabel")
         self.status_val_label.grid(row=0, column=1, sticky="w", padx=10)
+
+        status_actions_frame = tk.Frame(inner_status, background=self.card_color)
+        status_actions_frame.grid(row=0, column=2, rowspan=2, sticky="e")
+
+        self.refresh_contacts_btn = ttk.Button(status_actions_frame, text="Refresh", style="Browse.TButton", state="disabled", command=self.refresh_contacts_action)
+        self.refresh_contacts_btn.pack(side="left")
+
+        self.logout_btn = ttk.Button(status_actions_frame, text="Logout", style="Remove.TButton", state="disabled", command=self.logout_action)
+        self.logout_btn.pack(side="left", padx=(6, 0))
 
         self.session_user_label = ttk.Label(inner_status, text="No connected session details found.", style="CardLabel.TLabel", foreground="#9ca3af")
         self.session_user_label.grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
@@ -211,8 +223,14 @@ class WatsUpUI:
         self.file_details_label.pack(side="right", padx=10)
 
         # Step 3: Trigger Button & Progress indicators
-        self.send_btn = ttk.Button(inner_board, text="Send via local disk stream", state="disabled", command=self.initiate_transmission)
-        self.send_btn.pack(fill="x", pady=(25, 10))
+        send_row = tk.Frame(inner_board, background=self.card_color)
+        send_row.pack(fill="x", pady=(25, 10))
+
+        self.send_btn = ttk.Button(send_row, text="Send via local disk stream", state="disabled", command=self.initiate_transmission)
+        self.send_btn.pack(side="left", fill="x", expand=True)
+
+        self.cancel_btn = ttk.Button(send_row, text="Cancel", style="Remove.TButton", state="disabled", command=self.cancel_transmission)
+        self.cancel_btn.pack(side="left", padx=(8, 0))
 
         # Progress indicator panel
         self.progress_frame = tk.Frame(inner_board, background=self.card_color)
@@ -405,10 +423,15 @@ class WatsUpUI:
         has_files = len(self.selected_files) > 0
         is_connected = self.connection_status == "connected"
 
-        if has_recipient and has_files and is_connected:
+        if has_recipient and has_files and is_connected and not self.upload_active:
             self.send_btn.config(state="normal")
         else:
             self.send_btn.config(state="disabled")
+
+        if hasattr(self, "refresh_contacts_btn"):
+            self.refresh_contacts_btn.config(state="normal" if (is_connected and not self.upload_active) else "disabled")
+        if hasattr(self, "logout_btn"):
+            self.logout_btn.config(state="normal" if (is_connected and not self.upload_active) else "disabled")
 
         selected = self.queue_tree.selection()
         if selected and len(self.selected_files) > 0 and not self.upload_active:
@@ -439,6 +462,11 @@ class WatsUpUI:
             pass
 
     def start_background_polling(self):
+        try:
+            project_dir = os.path.dirname(os.path.abspath(__file__))
+            file_splitter.cleanup_orphaned_temp_dirs(project_dir, self.log_message)
+        except Exception:
+            pass
         # Poll connection state in a lightweight daemon thread
         threading.Thread(target=self.poll_state_loop, daemon=True).start()
 
@@ -506,9 +534,20 @@ class WatsUpUI:
                     bytes_sent = self.format_bytes(upload_progress.get("bytesSent") or 0)
                     total_bytes = self.format_bytes(upload_progress.get("totalBytes") or 0)
                     phase = upload_progress.get("phase") or "streaming"
+                    speed_bps = upload_progress.get("speedBytesPerSec") or 0
+                    eta_sec = upload_progress.get("etaSeconds")
 
                     self.upload_active = True
-                    if phase == "awaiting_confirmation":
+                    if phase == "cancelling":
+                        self.safe_after(0, self.update_progress_ui, percentage, "Cancelling transfer...", f"{percentage}%")
+                    elif phase == "uploading":
+                        speed_str = self.format_speed(speed_bps)
+                        eta_str = self.format_eta(eta_sec)
+                        meta_parts = [p for p in (speed_str, f"ETA {eta_str}" if eta_str else "") if p]
+                        meta = " • ".join(meta_parts)
+                        status_text = f"Uploading: {file_name} ({meta})" if meta else f"Uploading: {file_name}"
+                        self.safe_after(0, self.update_progress_ui, percentage, status_text, f"{percentage}% ({bytes_sent}/{total_bytes})")
+                    elif phase == "awaiting_confirmation":
                         status_text = "Upload finished — waiting for WhatsApp confirmation"
                         self.safe_after(0, self.update_progress_ui, 99, status_text, f"99% ({bytes_sent}/{total_bytes})")
                     else:
@@ -635,10 +674,11 @@ class WatsUpUI:
         self.recipient_combobox['values'] = []
         self.recipient_var.set("")
 
-    def fetch_contacts_list(self):
+    def fetch_contacts_list(self, force=False):
         self.fetching_contacts = True
         try:
-            contacts_res = self.make_api_request("/api/contacts")
+            endpoint = "/api/contacts?refresh=1" if force else "/api/contacts"
+            contacts_res = self.make_api_request(endpoint)
             if isinstance(contacts_res, list):
                 temp_map = {}
                 dropdown_values = []
@@ -655,9 +695,11 @@ class WatsUpUI:
                         dropdown_values.append(display)
 
                 # Check if the values actually changed to prevent dropdown reset spam
-                if set(self.contacts_data.keys()) != set(temp_map.keys()):
+                if force or set(self.contacts_data.keys()) != set(temp_map.keys()):
                     self.contacts_data = temp_map
                     self.safe_after(0, self.set_contacts_dropdown, dropdown_values)
+                if force:
+                    self.log_message("Contacts & groups refreshed.")
 
                 # If the engine has completed group sync, we mark contacts as fully fetched
                 # to stop future polling of this endpoint.
@@ -665,6 +707,48 @@ class WatsUpUI:
                     self.contacts_fetched = True
         finally:
             self.fetching_contacts = False
+
+    def refresh_contacts_action(self):
+        if self.connection_status != "connected" or self.upload_active or self.fetching_contacts:
+            return
+        self.contacts_fetched = False
+        self.groups_synced = False
+        self.log_message("Refreshing WhatsApp contacts & groups...")
+        threading.Thread(target=self.fetch_contacts_list, kwargs={"force": True}, daemon=True).start()
+
+    def logout_action(self):
+        if self.connection_status != "connected" or self.upload_active:
+            return
+        confirmed = messagebox.askyesno(
+            "Confirm Logout",
+            "Disconnect this WhatsApp session and wipe saved credentials?",
+            parent=self.root
+        )
+        if not confirmed:
+            return
+
+        if hasattr(self, "logout_btn"):
+            self.logout_btn.config(state="disabled")
+        if hasattr(self, "refresh_contacts_btn"):
+            self.refresh_contacts_btn.config(state="disabled")
+        self.log_message("Logging out of WhatsApp session...")
+
+        def do_logout():
+            res = self.make_api_request("/api/logout", data={}, timeout=10)
+            if isinstance(res, dict) and res.get("success"):
+                self.connection_status = "disconnected"
+                self.contacts_data = {}
+                self.contacts_fetched = False
+                self.groups_synced = False
+                self.safe_after(0, self.clear_contacts_dropdown)
+                self.safe_after(0, self.validate_inputs)
+                self.log_message(res.get("message", "Logged out successfully."))
+            else:
+                err = res.get("error", "Unknown logout error") if isinstance(res, dict) else "Unknown logout error"
+                self.log_message(f"Logout failed: {err}")
+                self.safe_after(0, self.validate_inputs)
+
+        threading.Thread(target=do_logout, daemon=True).start()
 
     def setup_default_self_contact(self, user_id):
         display = f"👤 [Me] Chat with Yourself \u200f(+{user_id})"
@@ -703,10 +787,17 @@ class WatsUpUI:
         if self.upload_active:
             return
         recipient = self.recipient_var.get().strip()
+        self.cancel_event.clear()
         self.send_btn.config(state="disabled", text="Sending... Please wait")
         self.browse_btn.config(state="disabled")
         self.remove_btn.config(state="disabled")
         self.recipient_combobox.config(state="disabled")
+        if hasattr(self, "cancel_btn"):
+            self.cancel_btn.config(text="Cancel", state="normal")
+        if hasattr(self, "refresh_contacts_btn"):
+            self.refresh_contacts_btn.config(state="disabled")
+        if hasattr(self, "logout_btn"):
+            self.logout_btn.config(state="disabled")
 
         self.log_message("Initiating stream pipeline...")
         self.upload_active = True # Speed up polling to 0.5s for smooth progress animation
@@ -714,6 +805,19 @@ class WatsUpUI:
 
         # Execute the transmission worker on a background thread so Tkinter remains completely responsive
         threading.Thread(target=self.transmission_worker, args=(recipient,), daemon=True).start()
+
+    def cancel_transmission(self):
+        if not self.upload_active:
+            return
+        self.cancel_event.set()
+        if hasattr(self, "cancel_btn"):
+            self.cancel_btn.config(text="Cancelling...", state="disabled")
+        self.log_message("Cancellation requested. Stopping active transfer...")
+
+        def do_cancel():
+            self.make_api_request("/api/cancel", data={}, timeout=5)
+
+        threading.Thread(target=do_cancel, daemon=True).start()
 
     def create_manifest_file(self, original_path, part_paths, is_rar):
         if part_paths:
@@ -753,7 +857,8 @@ class WatsUpUI:
             result = file_splitter.split_large_file(
                 filePath, temp_root=project_dir,
                 log_fn=self.log_message,
-                max_split_size=limit
+                max_split_size=limit,
+                cancel_event=self.cancel_event
             )
             self.current_temp_dir = result.temp_dir
             return (result.paths, result.is_split)
@@ -817,7 +922,8 @@ class WatsUpUI:
                 make_request_fn=self.make_api_request,
                 split_fn=split_adapter,
                 log_fn=self.log_message,
-                cleanup_fn=cleanup_adapter
+                cleanup_fn=cleanup_adapter,
+                cancel_event=self.cancel_event
             )
 
             self.safe_after(0, self.apply_transmission_result, result)
@@ -833,6 +939,9 @@ class WatsUpUI:
         self.browse_btn.config(state="normal")
         self.remove_btn.config(state="normal")
         self.recipient_combobox.config(state="normal")
+        if hasattr(self, "cancel_btn"):
+            self.cancel_btn.config(text="Cancel", state="disabled")
+        self.cancel_event.clear()
         self.upload_active = False # Revert to slow polling (2.0s)
         self.sending_queue = False
 
@@ -841,6 +950,9 @@ class WatsUpUI:
         if success:
             self.update_progress_ui(100, "Upload Completed Successfully!", "100%")
             messagebox.showinfo("Success", message, parent=self.root)
+        elif "cancelled" in str(message).lower():
+            self.update_progress_ui(0, "Upload Cancelled!", "0%")
+            messagebox.showinfo("Cancelled", message, parent=self.root)
         else:
             self.update_progress_ui(0, "Upload Failed!", "0%")
             messagebox.showerror("Error", message, parent=self.root)
@@ -899,6 +1011,23 @@ class WatsUpUI:
 
     def format_bytes(self, bytes_val):
         return file_splitter.format_bytes(bytes_val)
+
+    def format_speed(self, bytes_per_sec):
+        if not isinstance(bytes_per_sec, (int, float)) or bytes_per_sec <= 0 or bytes_per_sec != bytes_per_sec:
+            return ""
+        return f"{self.format_bytes(bytes_per_sec)}/s"
+
+    def format_eta(self, seconds):
+        if not isinstance(seconds, (int, float)) or seconds < 0 or seconds != seconds:
+            return ""
+        secs = int(round(seconds))
+        if secs < 60:
+            return f"{secs}s"
+        mins, rem_secs = divmod(secs, 60)
+        if mins < 60:
+            return f"{mins}m {rem_secs:02d}s"
+        hours, rem_mins = divmod(mins, 60)
+        return f"{hours}h {rem_mins:02d}m"
 
 if __name__ == "__main__":
     if HAS_DND:

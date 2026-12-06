@@ -1,3 +1,4 @@
+import errno
 import math
 import os
 import re
@@ -107,11 +108,38 @@ def safe_cleanup_temp_dir(temp_dir: str, temp_root: str, log_fn) -> bool:
             raise e
         return False
 
+def check_disk_space(target_dir: str, required_bytes: int, safety_margin_bytes: int = 100 * 1024 * 1024):
+    usage = shutil.disk_usage(target_dir)
+    needed_bytes = max(0, int(required_bytes)) + max(0, int(safety_margin_bytes))
+    return (usage.free >= needed_bytes, usage.free, needed_bytes)
+
+def cleanup_orphaned_temp_dirs(temp_root: str, log_fn) -> int:
+    cleaned = 0
+    try:
+        abs_root = os.path.realpath(temp_root)
+        if not os.path.isdir(abs_root):
+            return 0
+        for entry in os.listdir(abs_root):
+            if not entry.startswith("watsup_temp_split_"):
+                continue
+            entry_path = os.path.join(abs_root, entry)
+            if os.path.islink(entry_path) or not os.path.isdir(entry_path):
+                continue
+            try:
+                if safe_cleanup_temp_dir(entry_path, abs_root, log_fn):
+                    cleaned += 1
+            except Exception as e:
+                log_fn(f"Orphan cleanup warning for {entry}: {str(e)}")
+    except Exception as e:
+        log_fn(f"Orphan temp scan warning: {str(e)}")
+    return cleaned
+
 def split_large_file(
     filePath: str,
     temp_root: str,
     log_fn,
-    max_split_size: int = 1950 * 1024 * 1024
+    max_split_size: int = 1950 * 1024 * 1024,
+    cancel_event=None
 ) -> SplitResult:
     if not os.path.isfile(filePath):
         raise FileNotFoundError(f"File not found or not a regular file: {filePath}")
@@ -119,12 +147,21 @@ def split_large_file(
     if file_size <= max_split_size:
         return SplitResult(paths=[filePath], is_split=False, temp_dir=None)
 
+    if cancel_event is not None and cancel_event.is_set():
+        raise RuntimeError("Splitting cancelled by user.")
+
     num_parts = math.ceil(file_size / max_split_size)
     part_size_bytes = math.ceil(file_size / num_parts)
     part_size_mb = math.ceil(part_size_bytes / (1024 * 1024))
     file_name = os.path.basename(filePath)
 
     abs_root = os.path.realpath(temp_root)
+    has_space, free_bytes, needed_bytes = check_disk_space(abs_root, file_size)
+    if not has_space:
+        msg = f"Insufficient disk space to split '{file_name}': need ~{format_bytes(needed_bytes)}, available {format_bytes(free_bytes)}"
+        log_fn(f"❌ {msg}.")
+        raise OSError(errno.ENOSPC, msg)
+
     temp_dir = tempfile.mkdtemp(prefix="watsup_temp_split_", dir=abs_root)
     abs_temp = os.path.realpath(temp_dir)
     if not abs_temp.startswith(abs_root + os.sep):
@@ -141,11 +178,24 @@ def split_large_file(
     is_rar = bool(rar_bin)
 
     if is_rar:
+        if cancel_event is not None and cancel_event.is_set():
+            try:
+                safe_cleanup_temp_dir(temp_dir, temp_root, log_fn)
+            except ValueError:
+                pass
+            raise RuntimeError("Splitting cancelled by user.")
         log_fn(f"Using system RAR utility for authentic split RAR volumes (-m0 zero-compression)...")
         archive_base = os.path.join(temp_dir, file_name)
         cmd = [rar_bin, "a", "-m0", f"-v{part_size_mb}m", "-ep", "-@", "-y", "--", archive_base, filePath]
         try:
             subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=timeout)
+            if cancel_event is not None and cancel_event.is_set():
+                _purge_rar_fragments(temp_dir, log_fn)
+                try:
+                    safe_cleanup_temp_dir(temp_dir, temp_root, log_fn)
+                except ValueError:
+                    pass
+                raise RuntimeError("Splitting cancelled by user.")
 
             def natural_sort_key(s):
                 return [int(text) if text.isdigit() else text.lower() for text in re.split(r'(\d+)', s)]
@@ -166,7 +216,20 @@ def split_large_file(
         except subprocess.TimeoutExpired:
             log_fn(f"System RAR command timed out after {timeout} seconds. Cleaning up partial RAR volumes...")
             _purge_rar_fragments(temp_dir, log_fn)
+            if cancel_event is not None and cancel_event.is_set():
+                try:
+                    safe_cleanup_temp_dir(temp_dir, temp_root, log_fn)
+                except ValueError:
+                    pass
+                raise RuntimeError("Splitting cancelled by user.")
         except Exception as e:
+            if cancel_event is not None and cancel_event.is_set():
+                _purge_rar_fragments(temp_dir, log_fn)
+                try:
+                    safe_cleanup_temp_dir(temp_dir, temp_root, log_fn)
+                except ValueError:
+                    pass
+                raise RuntimeError("Splitting cancelled by user.")
             log_fn(f"System RAR command failed: {str(e)}. Cleaning up partial RAR volumes...")
             _purge_rar_fragments(temp_dir, log_fn)
 
@@ -177,12 +240,16 @@ def split_large_file(
     try:
         with open(filePath, 'rb') as f:
             while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RuntimeError("Splitting cancelled by user.")
                 part_name = f"{file_name}.part{part_num:03d}"
                 part_path = os.path.join(temp_dir, part_name)
 
                 bytes_written = 0
                 with open(part_path, 'wb') as out_f:
                     while bytes_written < part_size_bytes:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise RuntimeError("Splitting cancelled by user.")
                         read_len = min(buffer_size, part_size_bytes - bytes_written)
                         chunk = f.read(read_len)
                         if not chunk:

@@ -15,6 +15,7 @@ const {
     writeQrSecurely,
     enforceSecurePermissions,
     isProtectedInternalPath,
+    createTrackedUpload,
     fetchGroupsList,
     resolveWhatsAppVersion,
     getReconnectDelayMs,
@@ -283,6 +284,7 @@ test('all /api/* endpoints reject requests with missing or invalid token with 40
             { path: '/api/status', method: 'GET', body: null },
             { path: '/api/contacts', method: 'GET', body: null },
             { path: '/api/logout', method: 'POST', body: {} },
+            { path: '/api/cancel', method: 'POST', body: {} },
             { path: '/api/send', method: 'POST', body: { filePath: 'foo.txt', recipient: '123' } }
         ];
         for (const ep of endpoints) {
@@ -1173,4 +1175,132 @@ test('sanitizePayload handles circular references and redacts expanded sensitive
     assert.equal(sanitized.password, '[REDACTED_PASSWORD]');
     assert.equal(sanitized.safe, 'visible');
     assert.equal(sanitized.self, '[REDACTED_CIRCULAR]');
+});
+
+test('POST /api/cancel aborts an active upload and releases send lock', async () => {
+    const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'watsup-cancel-test-'));
+    const dummyPath = path.join(tempDirectory, 'payload.bin');
+    fs.writeFileSync(dummyPath, 'c'.repeat(512 * 1024), 'utf8');
+
+    const token = 'e'.repeat(64);
+    let streamStarted = createDeferred();
+    let allowFinish = false;
+    const app = createApp({
+        ipcToken: token,
+        connectionState: { status: 'connected' },
+        getSock: () => ({
+            sendMessage: async (jid, content) => {
+                const stream = content.document.stream;
+                if (!allowFinish) {
+                    streamStarted.resolve();
+                    await new Promise((resolve, reject) => {
+                        stream.on('error', reject);
+                        stream.on('end', resolve);
+                    });
+                    return { key: { id: 'never' } };
+                }
+                stream.resume();
+                await new Promise((resolve, reject) => {
+                    stream.on('end', resolve);
+                    stream.on('error', reject);
+                });
+                return { key: { id: 'ok' } };
+            }
+        })
+    });
+
+    const listener = await listen(app);
+    try {
+        const sendPromise = makeRequest(listener.port, '/api/send', 'POST', token, {
+            filePath: dummyPath,
+            recipient: '213661834572'
+        });
+        await streamStarted.promise;
+
+        const cancelRes = await makeRequest(listener.port, '/api/cancel', 'POST', token, {});
+        assert.equal(cancelRes.statusCode, 200);
+        assert.equal(cancelRes.body.cancelled, true);
+
+        const abortedSend = await sendPromise;
+        assert.equal(abortedSend.statusCode, 499);
+        assert.equal(abortedSend.body.cancelled, true);
+
+        const statusAfterCancel = await makeRequest(listener.port, '/api/status', 'GET', token);
+        assert.equal(statusAfterCancel.body.uploadProgress.active, false);
+        assert.equal(statusAfterCancel.body.uploadProgress.phase, 'cancelled');
+
+        allowFinish = true;
+        const nextSend = await makeRequest(listener.port, '/api/send', 'POST', token, {
+            filePath: dummyPath,
+            recipient: '213661834572'
+        });
+        assert.equal(nextSend.statusCode, 200);
+    } finally {
+        await closeServer(listener.server);
+        fs.rmSync(tempDirectory, { recursive: true, force: true });
+    }
+});
+
+test('createTrackedUpload reports live network speed, ETA, percentage, and respects AbortSignal', async () => {
+    const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'watsup-tracked-upload-'));
+    const encFile = path.join(tempDirectory, 'enc.bin');
+    const totalBytes = 1024 * 1024;
+    fs.writeFileSync(encFile, Buffer.alloc(totalBytes, 1));
+
+    try {
+        const ac = new AbortController();
+        const updates = [];
+        const trackedUpload = createTrackedUpload({
+            sock: { refreshMediaConn: async () => ({}) },
+            signal: ac.signal,
+            logger: { log() {} },
+            onProgress: (p) => updates.push(p),
+            createUpload: (cfg) => async () => {
+                assert.equal(cfg.options.signal, ac.signal);
+                cfg.options.onUploadProgress({ loaded: 512 * 1024 });
+                return { mediaUrl: 'https://mmg.whatsapp.net/test', directPath: '/test' };
+            }
+        });
+
+        const result = await trackedUpload(encFile, { mediaType: 'document', fileEncSha256B64: 'abc', timeoutMs: 1000 });
+        assert.equal(result.mediaUrl, 'https://mmg.whatsapp.net/test');
+        assert.equal(updates.length, 1);
+        assert.equal(updates[0].percentage, 50);
+        assert.equal(updates[0].total, totalBytes);
+        assert.equal(updates[0].phase, 'uploading');
+        assert.ok(updates[0].speedBytesPerSec > 0);
+        assert.ok(updates[0].etaSeconds >= 0);
+
+        ac.abort();
+        await assert.rejects(
+            () => trackedUpload(encFile, { mediaType: 'document', fileEncSha256B64: 'abc', timeoutMs: 1000 }),
+            (err) => err && err.code === 'ERR_UPLOAD_CANCELLED'
+        );
+    } finally {
+        fs.rmSync(tempDirectory, { recursive: true, force: true });
+    }
+});
+
+test('GET /api/contacts?refresh=1 triggers forced group sync', async () => {
+    const token = 'a'.repeat(64);
+    const calls = [];
+    const app = createApp({
+        ipcToken: token,
+        connectionState: { status: 'connected' },
+        fetchGroupsList: async (force = false) => {
+            calls.push(Boolean(force));
+        },
+        getSock: () => ({})
+    });
+
+    const listener = await listen(app);
+    try {
+        const normalRes = await makeRequest(listener.port, '/api/contacts', 'GET', token);
+        assert.equal(normalRes.statusCode, 200);
+        const refreshRes = await makeRequest(listener.port, '/api/contacts?refresh=1', 'GET', token);
+        assert.equal(refreshRes.statusCode, 200);
+        assert.deepEqual(calls, [false, true]);
+    } finally {
+        await closeServer(listener.server);
+    }
 });

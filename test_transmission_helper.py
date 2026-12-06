@@ -1,10 +1,11 @@
-import unittest
-from unittest.mock import MagicMock, patch
 import os
 import shutil
-import tempfile
-import sys
 import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import MagicMock, patch
 import transmission_helper
 
 class TestTransmissionHelper(unittest.TestCase):
@@ -251,6 +252,116 @@ print("ok")
 
             out = subprocess.check_output([sys.executable, script_path], cwd=temp_dir, text=True).strip()
             self.assertEqual(out, "ok")
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_run_transmission_loop_retries_transient_part_failure_and_succeeds(self):
+        temp_dir = tempfile.mkdtemp()
+        try:
+            orig_file = os.path.join(temp_dir, "big.bin")
+            p1 = os.path.join(temp_dir, "big.bin.part001")
+            p2 = os.path.join(temp_dir, "big.bin.part002")
+            for p in (orig_file, p1, p2):
+                with open(p, "wb") as f:
+                    f.write(b"data")
+
+            from file_splitter import SplitResult
+            split_fn = MagicMock(return_value=SplitResult(paths=[p1, p2], is_split=True, temp_dir=temp_dir))
+            cleanup_fn = MagicMock(return_value=True)
+            sleep_fn = MagicMock()
+            log_msgs = []
+            attempts = []
+
+            def mock_request(path, data, timeout):
+                attempts.append(data["filePath"])
+                if data["filePath"] == p2 and attempts.count(p2) == 1:
+                    return {"success": False, "status_code": 500, "error": "Temporary failure"}
+                return {"success": True}
+
+            res = transmission_helper.run_transmission_loop(
+                files_to_send=[orig_file],
+                target_jid="123@s.whatsapp.net",
+                make_request_fn=mock_request,
+                split_fn=split_fn,
+                log_fn=lambda m: log_msgs.append(m),
+                cleanup_fn=cleanup_fn,
+                sleep_fn=sleep_fn,
+                max_part_retries=2
+            )
+
+            self.assertEqual(res.success_count, 1)
+            self.assertEqual(res.failed_paths, [])
+            self.assertEqual(attempts.count(p2), 2)
+            sleep_fn.assert_any_call(3)
+            sleep_fn.assert_any_call(5)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_run_transmission_loop_does_not_retry_400_or_fatal_errors(self):
+        temp_dir = tempfile.mkdtemp()
+        try:
+            f1 = os.path.join(temp_dir, "bad.bin")
+            with open(f1, "wb") as f:
+                f.write(b"x")
+
+            from file_splitter import SplitResult
+            for status_code in (400, 401):
+                split_fn = MagicMock(return_value=SplitResult(paths=[f1], is_split=False, temp_dir=None))
+                make_request = MagicMock(return_value={"success": False, "status_code": status_code, "error": "Fail"})
+                sleep_fn = MagicMock()
+
+                res = transmission_helper.run_transmission_loop(
+                    files_to_send=[f1],
+                    target_jid="123@s.whatsapp.net",
+                    make_request_fn=make_request,
+                    split_fn=split_fn,
+                    log_fn=lambda m: None,
+                    cleanup_fn=MagicMock(),
+                    sleep_fn=sleep_fn,
+                    max_part_retries=2
+                )
+                self.assertEqual(res.success_count, 0)
+                self.assertEqual(make_request.call_count, 1)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_run_transmission_loop_cancel_event_stops_and_cleans_up(self):
+        temp_dir = tempfile.mkdtemp()
+        try:
+            f1 = os.path.join(temp_dir, "f1.bin")
+            f2 = os.path.join(temp_dir, "f2.bin")
+            for p in (f1, f2):
+                with open(p, "wb") as f:
+                    f.write(b"x")
+
+            from file_splitter import SplitResult
+            split_dir = os.path.join(temp_dir, "watsup_temp_split_x")
+            os.makedirs(split_dir)
+            split_fn = MagicMock(return_value=SplitResult(paths=[f1], is_split=True, temp_dir=split_dir))
+            cleanup_fn = MagicMock(return_value=True)
+            cancel_event = threading.Event()
+            seen_paths = []
+
+            def mock_request(path, data, timeout):
+                seen_paths.append(data["filePath"])
+                cancel_event.set()
+                return {"success": False, "status_code": 499, "cancelled": True, "error": "Upload cancelled by user."}
+
+            res = transmission_helper.run_transmission_loop(
+                files_to_send=[f1, f2],
+                target_jid="123@s.whatsapp.net",
+                make_request_fn=mock_request,
+                split_fn=split_fn,
+                log_fn=lambda m: None,
+                cleanup_fn=cleanup_fn,
+                cancel_event=cancel_event
+            )
+
+            self.assertTrue(res.aborted)
+            self.assertEqual(res.final_message, "Transmission cancelled by user.")
+            self.assertEqual(seen_paths, [f1])
+            self.assertEqual(res.failed_paths, [f1, f2])
+            cleanup_fn.assert_called_once_with(split_dir)
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 

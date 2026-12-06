@@ -6,7 +6,7 @@
  */
 
 const express = require('express');
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, getWAUploadToServer } = require('@whiskeysockets/baileys');
 const qrcodeTerminal = require('qrcode-terminal');
 const QRCode = require('qrcode');
 const fs = require('fs');
@@ -515,8 +515,84 @@ async function connectToWhatsApp() {
     });
 }
 
+function createTrackedUpload({ sock: targetSock, signal, logger = console, onProgress, createUpload = getWAUploadToServer }) {
+    return async (encFilePath, uploadOpts) => {
+        if (signal?.aborted) {
+            const abortErr = new Error('Upload cancelled by user.');
+            abortErr.code = 'ERR_UPLOAD_CANCELLED';
+            throw abortErr;
+        }
+
+        let encTotalBytes = 0;
+        try {
+            encTotalBytes = fs.statSync(encFilePath).size;
+        } catch (err) {
+            encTotalBytes = 0;
+        }
+
+        const uploadStart = Date.now();
+        let lastLoggedPct = -1;
+
+        const waUpload = createUpload({
+            customUploadHosts: [],
+            fetchAgent: undefined,
+            logger,
+            options: {
+                signal,
+                onUploadProgress: (evt) => {
+                    const rawLoaded = Number(evt?.loaded || 0);
+                    const loaded = encTotalBytes > 0 ? Math.min(rawLoaded, encTotalBytes) : rawLoaded;
+                    const elapsedSec = Math.max((Date.now() - uploadStart) / 1000, 0.001);
+                    const speedBytesPerSec = Math.round(loaded / elapsedSec);
+                    const remainingBytes = encTotalBytes > 0 ? Math.max(encTotalBytes - loaded, 0) : 0;
+                    const etaSeconds = (encTotalBytes > 0 && speedBytesPerSec > 0)
+                        ? Math.round(remainingBytes / speedBytesPerSec)
+                        : null;
+                    const percentage = encTotalBytes > 0
+                        ? Math.min(Math.round((loaded / encTotalBytes) * 100), 99)
+                        : 0;
+                    const phase = (encTotalBytes > 0 && loaded >= encTotalBytes)
+                        ? 'awaiting_confirmation'
+                        : 'uploading';
+
+                    if (typeof onProgress === 'function') {
+                        onProgress({
+                            loaded,
+                            total: encTotalBytes,
+                            percentage,
+                            speedBytesPerSec,
+                            etaSeconds,
+                            phase
+                        });
+                    }
+
+                    const rounded = Math.floor(percentage / 10) * 10;
+                    if (rounded > lastLoggedPct) {
+                        const mbLoaded = (loaded / (1024 * 1024)).toFixed(2);
+                        const mbTotal = (encTotalBytes / (1024 * 1024)).toFixed(2);
+                        const mbPerSec = (speedBytesPerSec / (1024 * 1024)).toFixed(2);
+                        logger.log(`[Pipeline] Uploaded ${rounded}% (${mbLoaded} MB / ${mbTotal} MB @ ${mbPerSec} MB/s)`);
+                        lastLoggedPct = rounded;
+                    }
+                }
+            }
+        }, targetSock.refreshMediaConn);
+
+        try {
+            return await waUpload(encFilePath, uploadOpts);
+        } catch (err) {
+            if (signal?.aborted) {
+                const abortErr = new Error('Upload cancelled by user.');
+                abortErr.code = 'ERR_UPLOAD_CANCELLED';
+                throw abortErr;
+            }
+            throw err;
+        }
+    };
+}
+
 let lastGroupSyncTime = 0;
-async function fetchGroupsList(overrideContactsMap, overrideCachePath) {
+async function fetchGroupsList(overrideContactsMap, overrideCachePath, force = false) {
     if (!sock || connectionState.status !== 'connected') return;
     const myGen = currentSocketGeneration;
     const activeContactsMap = overrideContactsMap || contactsMap;
@@ -526,7 +602,7 @@ async function fetchGroupsList(overrideContactsMap, overrideCachePath) {
         return currentGroupSyncPromise;
     }
 
-    if (lastSyncedGeneration === myGen) {
+    if (!force && lastSyncedGeneration === myGen) {
         connectionState.groupsSynced = true;
         return;
     }
@@ -595,7 +671,7 @@ function createApp(config = {}) {
     const getActiveSock = config.getSock || (() => sock);
     const activeContacts = config.contactsMap || contactsMap;
     const activeCachePath = config.cachePath || cachePath;
-    const syncGroups = config.fetchGroupsList || (() => fetchGroupsList(activeContacts, activeCachePath));
+    const syncGroups = config.fetchGroupsList || ((force = false) => fetchGroupsList(activeContacts, activeCachePath, force));
     const clearAuth = config.deleteAuthFolder || deleteAuthFolder;
     const onLogout = typeof config.onLogout === 'function' ? config.onLogout : null;
 
@@ -604,6 +680,7 @@ function createApp(config = {}) {
     }
 
     let sendInProgress = false;
+    let activeAbortController = null;
     const uploadProgress = {
         active: false,
         fileName: '',
@@ -611,6 +688,8 @@ function createApp(config = {}) {
         totalBytes: 0,
         percentage: 0,
         phase: 'idle',
+        speedBytesPerSec: 0,
+        etaSeconds: null,
         error: null
     };
 
@@ -626,7 +705,12 @@ function createApp(config = {}) {
     });
 
     app.get('/api/contacts', async (req, res) => {
-        Promise.resolve(syncGroups()).catch(() => {});
+        const forceRefresh = req.query && (req.query.refresh === '1' || req.query.refresh === 'true');
+        if (forceRefresh) {
+            await Promise.resolve(syncGroups(true)).catch(() => {});
+        } else {
+            Promise.resolve(syncGroups(false)).catch(() => {});
+        }
 
         const list = Array.from(activeContacts.values());
         list.sort((a, b) => a.name.localeCompare(b.name));
@@ -662,10 +746,22 @@ function createApp(config = {}) {
         }
     });
 
+    app.post('/api/cancel', (req, res) => {
+        if (!sendInProgress || !activeAbortController) {
+            return res.json({ success: true, cancelled: false, message: 'No active file transmission to cancel.' });
+        }
+        console.log('[Pipeline] Cancellation requested by user.');
+        uploadProgress.phase = 'cancelling';
+        activeAbortController.abort();
+        return res.json({ success: true, cancelled: true, message: 'Cancellation requested.' });
+    });
+
     app.post('/api/send', async (req, res) => {
         let fileStream = null;
         let progressStream = null;
         let lockAcquired = false;
+        let abortController = null;
+        let onAbort = null;
         try {
             const { filePath, recipient } = req.body || {};
 
@@ -730,14 +826,21 @@ function createApp(config = {}) {
                 totalBytes,
                 percentage: 0,
                 phase: 'streaming',
+                speedBytesPerSec: 0,
+                etaSeconds: null,
                 error: null
             });
+
+            abortController = new AbortController();
+            activeAbortController = abortController;
 
             let lastLoggedPercent = -1;
             fileStream = fs.createReadStream(resolvedFilePath, { highWaterMark: 1024 * 1024 });
             progressStream = new ProgressStream(totalBytes, (bytesRead, total, percentage) => {
+                const elapsedSec = Math.max((Date.now() - startTime) / 1000, 0.001);
                 uploadProgress.bytesSent = bytesRead;
                 uploadProgress.percentage = percentage;
+                uploadProgress.speedBytesPerSec = Math.round(bytesRead / elapsedSec);
 
                 if (bytesRead >= total && uploadProgress.phase === 'streaming') {
                     uploadProgress.phase = 'awaiting_confirmation';
@@ -754,13 +857,48 @@ function createApp(config = {}) {
                     progressStream.destroy(streamErr);
                 }
             });
+            onAbort = () => {
+                const cancelErr = new Error('Upload cancelled by user.');
+                cancelErr.code = 'ERR_UPLOAD_CANCELLED';
+                if (fileStream && !fileStream.destroyed) {
+                    try { fileStream.destroy(cancelErr); } catch (e) {}
+                }
+                if (progressStream && !progressStream.destroyed) {
+                    try { progressStream.destroy(cancelErr); } catch (e) {}
+                }
+            };
+            abortController.signal.addEventListener('abort', onAbort, { once: true });
             fileStream.pipe(progressStream);
 
-            await currentSock.sendMessage(jid, {
+            const messagePayload = {
                 document: { stream: progressStream },
                 mimetype: getMimeType(resolvedFilePath),
                 fileName
-            });
+            };
+            if (typeof currentSock.refreshMediaConn === 'function') {
+                const trackedUpload = createTrackedUpload({
+                    sock: currentSock,
+                    signal: abortController.signal,
+                    logger: console,
+                    onProgress: (p) => {
+                        uploadProgress.bytesSent = p.loaded;
+                        uploadProgress.totalBytes = p.total;
+                        uploadProgress.percentage = p.percentage;
+                        uploadProgress.speedBytesPerSec = p.speedBytesPerSec;
+                        uploadProgress.etaSeconds = p.etaSeconds;
+                        uploadProgress.phase = p.phase;
+                    }
+                });
+                await currentSock.sendMessage(jid, messagePayload, { upload: trackedUpload });
+            } else {
+                await currentSock.sendMessage(jid, messagePayload);
+            }
+
+            if (abortController.signal.aborted) {
+                const cancelErr = new Error('Upload cancelled by user.');
+                cancelErr.code = 'ERR_UPLOAD_CANCELLED';
+                throw cancelErr;
+            }
 
             const durationMs = Date.now() - startTime;
             const sizeMb = totalBytes / (1024 * 1024);
@@ -769,6 +907,8 @@ function createApp(config = {}) {
             uploadProgress.bytesSent = totalBytes;
             uploadProgress.percentage = 100;
             uploadProgress.phase = 'completed';
+            uploadProgress.speedBytesPerSec = durationMs > 0 ? Math.round(totalBytes / (durationMs / 1000)) : 0;
+            uploadProgress.etaSeconds = 0;
 
             console.log(`[Pipeline] Successfully sent ${fileName} (${sizeMb.toFixed(2)} MB) in ${(durationMs / 1000).toFixed(2)}s (${speedMbps.toFixed(2)} Mbps)`);
 
@@ -780,11 +920,27 @@ function createApp(config = {}) {
             if (progressStream) {
                 try { progressStream.destroy(); } catch (cleanupErr) {}
             }
+            if (abortController && (abortController.signal.aborted || err?.code === 'ERR_UPLOAD_CANCELLED')) {
+                console.warn('[Pipeline] Transfer cancelled by user.');
+                uploadProgress.phase = 'cancelled';
+                uploadProgress.error = 'Upload cancelled by user.';
+                uploadProgress.speedBytesPerSec = 0;
+                uploadProgress.etaSeconds = null;
+                return res.status(499).json({ success: false, cancelled: true, error: 'Upload cancelled by user.' });
+            }
             console.error('[Pipeline] High-performance transfer failed:', formatErrorBriefly(err));
             uploadProgress.phase = 'failed';
             uploadProgress.error = formatErrorBriefly(err);
+            uploadProgress.speedBytesPerSec = 0;
+            uploadProgress.etaSeconds = null;
             res.status(500).json({ success: false, error: 'Transmission failed: Internal server error' });
         } finally {
+            if (abortController && onAbort) {
+                abortController.signal.removeEventListener('abort', onAbort);
+            }
+            if (abortController && activeAbortController === abortController) {
+                activeAbortController = null;
+            }
             if (fileStream && !fileStream.destroyed) {
                 try { fileStream.destroy(); } catch (cleanupErr) {}
             }
@@ -899,6 +1055,7 @@ module.exports = {
     writeQrSecurely,
     enforceSecurePermissions,
     isProtectedInternalPath,
+    createTrackedUpload,
     fetchGroupsList,
     resolveWhatsAppVersion,
     getReconnectDelayMs,

@@ -921,5 +921,79 @@ class TestUiHardening(unittest.TestCase):
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
+    def test_check_engine_status_displays_live_upload_speed_and_eta(self):
+        self.ui.make_api_request = MagicMock(return_value={
+            "status": "connected",
+            "userInfo": {"id": "123:1@s.whatsapp.net", "name": "Tester"},
+            "groupsSynced": True,
+            "uploadProgress": {
+                "active": True,
+                "fileName": "big.mkv",
+                "bytesSent": 10 * 1024 * 1024,
+                "totalBytes": 20 * 1024 * 1024,
+                "percentage": 50,
+                "phase": "uploading",
+                "speedBytesPerSec": 2 * 1024 * 1024,
+                "etaSeconds": 75
+            }
+        })
+        self.ui.contacts_data = {"self": "123@s.whatsapp.net"}
+        self.ui.last_status = "connected"
+
+        self.ui.check_engine_status()
+        self.ui.update_progress_ui.assert_called_with(
+            50,
+            "Uploading: big.mkv (2.0 MB/s • ETA 1m 15s)",
+            "50% (10.0 MB/20.0 MB)"
+        )
+
+    def test_cancel_transmission_sets_event_and_calls_api_cancel(self):
+        self.ui.upload_active = True
+        self.ui.cancel_btn = MagicMock()
+        self.ui.make_api_request = MagicMock(return_value={"success": True, "cancelled": True})
+
+        def run_sync_thread(target=None, daemon=None, **kwargs):
+            t = MagicMock()
+            t.start.side_effect = target
+            return t
+
+        with patch("threading.Thread", side_effect=run_sync_thread):
+            self.ui.cancel_transmission()
+
+        self.assertTrue(self.ui.cancel_event.is_set())
+        self.ui.cancel_btn.config.assert_called_with(text="Cancelling...", state="disabled")
+        self.ui.make_api_request.assert_called_once_with("/api/cancel", data={}, timeout=5)
+
+    def test_refresh_contacts_and_logout_actions(self):
+        self.ui.connection_status = "connected"
+        self.ui.upload_active = False
+        self.ui.fetching_contacts = False
+        self.ui.logout_btn = MagicMock()
+        self.ui.refresh_contacts_btn = MagicMock()
+        self.ui.make_api_request = MagicMock(return_value=[{"id": "123@s.whatsapp.net", "name": "Alice"}])
+
+        def run_sync_thread(target=None, kwargs=None, daemon=None):
+            t = MagicMock()
+            t.start.side_effect = lambda: target(**(kwargs or {}))
+            return t
+
+        with patch("threading.Thread", side_effect=run_sync_thread):
+            self.ui.refresh_contacts_action()
+
+        self.ui.make_api_request.assert_called_once_with("/api/contacts?refresh=1")
+
+        self.ui.make_api_request.reset_mock()
+        self.ui.make_api_request.return_value = {"success": True, "message": "Logged out successfully."}
+        with patch("ui.messagebox.askyesno", return_value=False):
+            self.ui.logout_action()
+        self.ui.make_api_request.assert_not_called()
+
+        with patch("ui.messagebox.askyesno", return_value=True), \
+             patch("threading.Thread", side_effect=run_sync_thread):
+            self.ui.logout_action()
+        self.ui.make_api_request.assert_called_once_with("/api/logout", data={}, timeout=10)
+        self.assertEqual(self.ui.contacts_data, {})
+        self.assertEqual(self.ui.connection_status, "disconnected")
+
 if __name__ == '__main__':
     unittest.main()

@@ -2110,6 +2110,61 @@ test_setup_desktop_shortcuts_rejects_symlink() {
     echo "✅ setup_desktop_shortcuts Symlink Rejection passed!"
 }
 
+test_npm_reinstall_on_lockfile_hash_change() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    echo "🧪 Running Test: NPM Auto-Reinstall on Lockfile Hash Change..."
+    setup_success_mocks
+
+    local w_dir="$TEST_TEMP_DIR/npm_hash_work"
+    safe_reset_dir "$w_dir"
+    cd "$w_dir"
+
+    cat << 'EOF' > "$TEST_BIN_DIR/npm"
+#!/bin/bash
+echo "npm $*" >> "$WATSUP_TEST_ROOT/mock_calls.log"
+if [ "$1" = "ci" ]; then
+    mkdir -p node_modules/express
+fi
+exit 0
+EOF
+    safe_make_test_executable "$TEST_BIN_DIR/npm"
+
+    echo '{"lockfileVersion":3,"v":1}' > package-lock.json
+    rm -f "$TEST_TEMP_DIR/mock_calls.log"
+
+    # 1. Initial install runs npm ci --omit=dev and records hash stamp
+    install_node_modules || assert_test_fail
+    local count1
+    count1=$(grep -c "^npm ci --omit=dev$" "$TEST_TEMP_DIR/mock_calls.log" 2>/dev/null || echo 0)
+    if [ "$count1" -ne 1 ] || [ ! -f "node_modules/.watsup_lock.sha256" ]; then
+        echo "❌ Initial install failed or stamp file missing (count1=$count1)" >&2
+        assert_test_fail
+    fi
+
+    # 2. Unchanged lockfile skips npm ci
+    install_node_modules || assert_test_fail
+    local count2
+    count2=$(grep -c "^npm ci --omit=dev$" "$TEST_TEMP_DIR/mock_calls.log" 2>/dev/null || echo 0)
+    if [ "$count2" -ne 1 ]; then
+        echo "❌ Expected unchanged lockfile to skip npm ci (count2=$count2)" >&2
+        assert_test_fail
+    fi
+
+    # 3. Changed lockfile triggers npm ci --omit=dev automatically
+    echo '{"lockfileVersion":3,"v":2}' > package-lock.json
+    install_node_modules || assert_test_fail
+    local count3
+    count3=$(grep -c "^npm ci --omit=dev$" "$TEST_TEMP_DIR/mock_calls.log" 2>/dev/null || echo 0)
+    if [ "$count3" -ne 2 ]; then
+        echo "❌ Expected changed lockfile to trigger npm ci (count3=$count3)" >&2
+        assert_test_fail
+    fi
+
+    cd "$APP_DIR"
+    assert_test_pass
+    echo "✅ NPM Auto-Reinstall on Lockfile Hash Change passed!"
+}
+
 # Run all test cases in order
 test_sandbox_safety_enforced_on_mocks
 test_nonexistent_evil_sibling_path_rejected
@@ -2158,6 +2213,7 @@ test_log_rotation_full_success
 
 test_signal_traps
 test_npm_safety_matrix
+test_npm_reinstall_on_lockfile_hash_change
 
 echo "🎉 All launch.sh mock shell tests completed!"
 echo "passed: $TESTS_PASSED"
