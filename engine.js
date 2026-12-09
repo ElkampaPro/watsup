@@ -767,8 +767,32 @@ function createTrackedUpload({ sock: targetSock, signal, logger = console, onPro
 
         const hosts = Array.isArray(uploadInfo?.hosts) ? [...uploadInfo.hosts] : [];
         let urls;
-        for (const hostEntry of hosts) {
-            const hostname = hostEntry?.hostname;
+        let refreshedAuth = false;
+
+        for (let i = 0; i < hosts.length; i++) {
+            const refreshHostsAndReset = async () => {
+                refreshedAuth = true;
+                try {
+                    const refreshed = await targetSock.refreshMediaConn(true);
+                    if (refreshed) {
+                        uploadInfo = refreshed;
+                        if (Array.isArray(refreshed.hosts) && refreshed.hosts.length > 0) {
+                            hosts.splice(0, hosts.length, ...refreshed.hosts);
+                            i = -1;
+                        } else {
+                            i -= 1;
+                        }
+                        return true;
+                    }
+                } catch (refreshErr) {
+                    if (typeof logger?.warn === 'function') {
+                        logger.warn(`[Pipeline] Failed to refresh media connection: ${formatErrorBriefly(refreshErr)}`);
+                    }
+                }
+                return false;
+            };
+
+            const hostname = hosts[i]?.hostname;
             if (!hostname) continue;
             if (signal?.aborted) {
                 throw createCancelledUploadError();
@@ -789,7 +813,10 @@ function createTrackedUpload({ sock: targetSock, signal, logger = console, onPro
                     };
                     break;
                 }
-                uploadInfo = await targetSock.refreshMediaConn(true);
+                if (!refreshedAuth) {
+                    await refreshHostsAndReset();
+                    continue;
+                }
                 throw new Error(`Upload failed on ${hostname}: empty response payload`);
             } catch (err) {
                 if (signal?.aborted || err?.code === 'ERR_UPLOAD_CANCELLED') {
@@ -797,6 +824,9 @@ function createTrackedUpload({ sock: targetSock, signal, logger = console, onPro
                 }
                 if (typeof logger?.warn === 'function') {
                     logger.warn(`[Pipeline] Upload attempt failed on ${hostname}: ${formatErrorBriefly(err)}`);
+                }
+                if ((err?.statusCode === 401 || err?.statusCode === 403) && !refreshedAuth) {
+                    await refreshHostsAndReset();
                 }
             }
         }
@@ -957,6 +987,22 @@ function createApp(config = {}) {
                 try { currentSock.end(); } catch (e) {}
             }
             clearAuth();
+            activeContacts.clear();
+            if (activeCachePath) {
+                try {
+                    if (fs.existsSync(activeCachePath)) {
+                        fs.unlinkSync(activeCachePath);
+                    }
+                } catch (e) {}
+            }
+            if (!config.deleteAuthFolder) {
+                const qrFile = path.join(__dirname, 'qr.png');
+                try {
+                    if (fs.existsSync(qrFile)) {
+                        fs.unlinkSync(qrFile);
+                    }
+                } catch (e) {}
+            }
             Object.assign(activeState, { status: 'disconnected', userInfo: null, qrAvailable: false, groupsSynced: false });
         };
 
@@ -1078,6 +1124,7 @@ function createApp(config = {}) {
             abortController = new AbortController();
             activeAbortController = abortController;
 
+            const useTrackedUpload = typeof currentSock.refreshMediaConn === 'function';
             let lastLoggedPercent = -1;
             fileStream = fs.createReadStream(resolvedFilePath, { highWaterMark: 1024 * 1024 });
             progressStream = new ProgressStream(totalBytes, (bytesRead, total, percentage) => {
@@ -1086,7 +1133,7 @@ function createApp(config = {}) {
                 uploadProgress.percentage = percentage;
                 uploadProgress.speedBytesPerSec = Math.round(bytesRead / elapsedSec);
 
-                if (bytesRead >= total && uploadProgress.phase === 'streaming') {
+                if (!useTrackedUpload && bytesRead >= total && uploadProgress.phase === 'streaming') {
                     uploadProgress.phase = 'awaiting_confirmation';
                 }
 
@@ -1119,7 +1166,7 @@ function createApp(config = {}) {
                 mimetype: getMimeType(resolvedFilePath),
                 fileName
             };
-            if (typeof currentSock.refreshMediaConn === 'function') {
+            if (useTrackedUpload) {
                 const trackedUpload = createTrackedUpload({
                     sock: currentSock,
                     signal: abortController.signal,

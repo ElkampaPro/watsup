@@ -6,6 +6,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 from typing import List, NamedTuple, Optional
 
 class SplitResult(NamedTuple):
@@ -134,6 +135,39 @@ def cleanup_orphaned_temp_dirs(temp_root: str, log_fn) -> int:
         log_fn(f"Orphan temp scan warning: {str(e)}")
     return cleaned
 
+def _stop_proc(proc) -> None:
+    try:
+        proc.terminate()
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=3)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+def _run_rar_cancellable(cmd, timeout: int, cancel_event) -> None:
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + timeout
+    while proc.poll() is None:
+        if cancel_event is not None and cancel_event.is_set():
+            _stop_proc(proc)
+            raise RuntimeError("Splitting cancelled by user.")
+        if time.monotonic() >= deadline:
+            _stop_proc(proc)
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+        if cancel_event is not None:
+            cancel_event.wait(timeout=0.25)
+        else:
+            time.sleep(0.25)
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise RuntimeError("Splitting cancelled by user.")
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd)
+
 def split_large_file(
     filePath: str,
     temp_root: str,
@@ -188,7 +222,7 @@ def split_large_file(
         archive_base = os.path.join(temp_dir, file_name)
         cmd = [rar_bin, "a", "-m0", f"-v{part_size_mb}m", "-ep", "-@", "-y", "--", archive_base, filePath]
         try:
-            subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=timeout)
+            _run_rar_cancellable(cmd, timeout, cancel_event)
             if cancel_event is not None and cancel_event.is_set():
                 _purge_rar_fragments(temp_dir, log_fn)
                 try:

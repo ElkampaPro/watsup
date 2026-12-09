@@ -2,6 +2,22 @@ import os
 import json
 import urllib.request
 import urllib.error
+import urllib.parse
+
+_DIRECT_LOOPBACK_OPENER = None
+_DEFAULT_URLOPEN = urllib.request.urlopen
+_PROXY_ENV_VARS = ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")
+
+def _get_direct_loopback_opener(url: str):
+    global _DIRECT_LOOPBACK_OPENER
+    hostname = urllib.parse.urlparse(url).hostname
+    if hostname not in ("127.0.0.1", "localhost", "::1"):
+        return None
+    if not any(os.environ.get(var) for var in _PROXY_ENV_VARS):
+        return None
+    if _DIRECT_LOOPBACK_OPENER is None:
+        _DIRECT_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return _DIRECT_LOOPBACK_OPENER
 
 def load_ipc_token(token_path):
     """
@@ -40,7 +56,10 @@ def make_api_request(
             headers=headers
         )
 
-        open_fn = opener.open if opener else urllib.request.urlopen
+        effective_opener = opener
+        if effective_opener is None and urllib.request.urlopen is _DEFAULT_URLOPEN:
+            effective_opener = _get_direct_loopback_opener(url)
+        open_fn = effective_opener.open if effective_opener else urllib.request.urlopen
         with open_fn(req, timeout=timeout) as response:
             return json.loads(response.read().decode('utf-8'))
     except urllib.error.HTTPError as e:

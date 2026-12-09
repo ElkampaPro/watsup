@@ -1482,3 +1482,89 @@ test('POST /api/logout times out hanging sock.logout(), ends socket, calls onLog
         await closeServer(listener.server);
     }
 });
+
+test('createTrackedUpload refreshes media connection and retries once on HTTP 401/403', async () => {
+    const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'watsup-upload-401-'));
+    const encFile = path.join(tempDirectory, 'enc.bin');
+    fs.writeFileSync(encFile, Buffer.alloc(64 * 1024, 2));
+
+    let attemptUrls = [];
+    const serverListener = await listen((req, res) => {
+        attemptUrls.push(req.url);
+        req.resume();
+        req.on('end', () => {
+            if (req.url.includes('auth=expired-token')) {
+                res.statusCode = 401;
+                res.end('unauthorized');
+                return;
+            }
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({
+                url: 'https://mmg.whatsapp.net/v/t62/refreshed',
+                direct_path: '/v/t62/refreshed'
+            }));
+        });
+    });
+
+    try {
+        const refreshCalls = [];
+        const trackedUpload = createTrackedUpload({
+            sock: {
+                refreshMediaConn: async (force) => {
+                    refreshCalls.push(Boolean(force));
+                    return {
+                        auth: force ? 'fresh-token' : 'expired-token',
+                        hosts: [{ hostname: `127.0.0.1:${serverListener.port}` }]
+                    };
+                }
+            },
+            protocol: 'http:',
+            logger: { log() {}, warn() {} }
+        });
+
+        const result = await trackedUpload(encFile, {
+            mediaType: 'document',
+            fileEncSha256B64: 'xyz',
+            timeoutMs: 3000
+        });
+
+        assert.deepEqual(refreshCalls, [false, true]);
+        assert.equal(attemptUrls.length, 2);
+        assert.match(attemptUrls[0], /auth=expired-token/);
+        assert.match(attemptUrls[1], /auth=fresh-token/);
+        assert.equal(result.mediaUrl, 'https://mmg.whatsapp.net/v/t62/refreshed');
+        assert.equal(result.directPath, '/v/t62/refreshed');
+    } finally {
+        await closeServer(serverListener.server);
+        fs.rmSync(tempDirectory, { recursive: true, force: true });
+    }
+});
+
+test('POST /api/logout clears contactsMap and removes persisted cache file', async () => {
+    const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'watsup-logout-cache-'));
+    const tempCachePath = path.join(tempDirectory, 'contacts_cache.json');
+    fs.writeFileSync(tempCachePath, JSON.stringify([{ id: '123@s.whatsapp.net', name: 'Alice' }]), 'utf8');
+
+    const contacts = new Map([['123@s.whatsapp.net', { id: '123@s.whatsapp.net', name: 'Alice' }]]);
+    const token = 'c'.repeat(64);
+    const app = createApp({
+        ipcToken: token,
+        connectionState: { status: 'connected' },
+        contactsMap: contacts,
+        cachePath: tempCachePath,
+        deleteAuthFolder: () => {},
+        getSock: () => ({})
+    });
+
+    const listener = await listen(app);
+    try {
+        const res = await makeRequest(listener.port, '/api/logout', 'POST', token, {});
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.body.success, true);
+        assert.equal(contacts.size, 0);
+        assert.equal(fs.existsSync(tempCachePath), false);
+    } finally {
+        await closeServer(listener.server);
+        fs.rmSync(tempDirectory, { recursive: true, force: true });
+    }
+});

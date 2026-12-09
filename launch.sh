@@ -264,12 +264,25 @@ cleanup_active_temp() {
     return 0
 }
 
+cleanup_runtime_processes() {
+    if [ -n "${TAIL_PID:-}" ]; then
+        kill "$TAIL_PID" 2>/dev/null || true
+        TAIL_PID=""
+    fi
+    if [ "${REUSE_ENGINE:-false}" = "false" ] && [ -n "${ENGINE_PID:-}" ]; then
+        cleanup_pid_file
+        ENGINE_PID=""
+    fi
+}
+
 cleanup_exit() {
+    cleanup_runtime_processes
     cleanup_active_temp
 }
 
 cleanup_sig() {
     local sig="$1"
+    cleanup_runtime_processes
     cleanup_active_temp
     trap - "$sig"
     kill -s "$sig" "$$"
@@ -1063,7 +1076,6 @@ run_launcher() {
     install_prerequisites
     install_node_modules
     setup_desktop_shortcuts
-    configure_safe_tmpdir
 
     # Check port occupancy
     if lsof -Pi :$PORT -sTCP:LISTEN -t >/dev/null ; then
@@ -1085,6 +1097,7 @@ run_launcher() {
     fi
 
     if [ "$REUSE_ENGINE" = "false" ]; then
+        configure_safe_tmpdir
         if ! rotate_engine_log; then
             echo "⚠️ Warning: Log rotation failed; continuing by appending to the original engine.log."
         fi
@@ -1176,14 +1189,8 @@ run_launcher() {
     echo ""
     echo "🧹 Shutting down WatsUp Streamer..."
 
-    if [ -n "$TAIL_PID" ]; then
-        kill $TAIL_PID 2>/dev/null
-    fi
-
-    # Cleanup background engine if we started it (reused engine remains untouched)
-    if [ "$REUSE_ENGINE" = "false" ] && [ -n "$ENGINE_PID" ]; then
-        cleanup_pid_file
-    fi
+    # Cleanup tail and background engine if we started it (reused engine remains untouched)
+    cleanup_runtime_processes
 
     echo "✨ Goodbye!"
     echo ""

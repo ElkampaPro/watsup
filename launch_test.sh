@@ -2165,6 +2165,50 @@ EOF
     echo "✅ NPM Auto-Reinstall on Lockfile Hash Change passed!"
 }
 
+test_cleanup_runtime_processes() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    echo "🧪 Running Test: Cleanup Runtime Processes Helper..."
+
+    local out_reuse
+    out_reuse=$(bash -c '
+        source ./launch.sh
+        cleanup_pid_file() {
+            echo "cleanup_pid_file_called"
+        }
+        REUSE_ENGINE=true
+        ENGINE_PID="999999"
+        sleep 5 &
+        TAIL_PID=$!
+        cleanup_runtime_processes
+        wait "$TAIL_PID" 2>/dev/null || true
+        echo "REMAINING_TAIL=$TAIL_PID REMAINING_ENGINE=$ENGINE_PID"
+    ')
+    if echo "$out_reuse" | grep -q "cleanup_pid_file_called" || [[ "$out_reuse" != *"REMAINING_TAIL= REMAINING_ENGINE=999999"* ]]; then
+        echo "❌ REUSE_ENGINE=true cleanup mismatch: $out_reuse" >&2
+        assert_test_fail
+    fi
+
+    local out_owned
+    out_owned=$(bash -c '
+        source ./launch.sh
+        cleanup_pid_file() {
+            echo "cleanup_pid_file_called"
+        }
+        REUSE_ENGINE=false
+        ENGINE_PID="999999"
+        TAIL_PID=""
+        cleanup_runtime_processes
+        echo "REMAINING_ENGINE=$ENGINE_PID"
+    ')
+    if ! echo "$out_owned" | grep -q "cleanup_pid_file_called" || [[ "$out_owned" != *"REMAINING_ENGINE="* ]]; then
+        echo "❌ REUSE_ENGINE=false cleanup mismatch: $out_owned" >&2
+        assert_test_fail
+    fi
+
+    assert_test_pass
+    echo "✅ Cleanup Runtime Processes Helper passed!"
+}
+
 # Run all test cases in order
 test_sandbox_safety_enforced_on_mocks
 test_nonexistent_evil_sibling_path_rejected
@@ -2212,6 +2256,7 @@ test_log_rotation_rm_temp_files
 test_log_rotation_full_success
 
 test_signal_traps
+test_cleanup_runtime_processes
 test_npm_safety_matrix
 test_npm_reinstall_on_lockfile_hash_change
 

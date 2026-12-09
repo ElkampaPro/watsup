@@ -10,6 +10,33 @@ from collections import namedtuple
 from unittest.mock import MagicMock, patch
 import file_splitter
 
+class _FakePopenProc:
+    def __init__(self, poll_fn=None, wait_fn=None, on_terminate=None, returncode=0):
+        self._poll_fn = poll_fn or (lambda: returncode)
+        self._wait_fn = wait_fn or (lambda timeout=None: returncode)
+        self._on_terminate = on_terminate
+        self.returncode = returncode
+        self.terminated = False
+        self.killed = False
+
+    def poll(self):
+        res = self._poll_fn()
+        if res is not None:
+            self.returncode = res
+        return res
+
+    def wait(self, timeout=None):
+        return self._wait_fn(timeout=timeout)
+
+    def terminate(self):
+        self.terminated = True
+        if self._on_terminate:
+            self._on_terminate()
+
+    def kill(self):
+        self.killed = True
+
+
 class TestFileSplitter(unittest.TestCase):
     def setUp(self):
         self.temp_root = tempfile.mkdtemp()
@@ -121,7 +148,7 @@ class TestFileSplitter(unittest.TestCase):
         with open(test_file, "wb") as f:
             f.write(b"x" * 25)
 
-        def mock_run(cmd, *args, **kwargs):
+        def mock_popen(cmd, *args, **kwargs):
             self.assertIn("-ep", cmd)
             self.assertIn("-@", cmd)
             self.assertIn("--", cmd)
@@ -129,10 +156,10 @@ class TestFileSplitter(unittest.TestCase):
             for i in range(1, 3):
                 with open(os.path.join(temp_dir, f"large.txt.part{i:02d}.rar"), "wb") as f_rar:
                     f_rar.write(b"rarpart")
-            return MagicMock()
+            return _FakePopenProc(returncode=0)
 
         with patch('shutil.which', return_value="/usr/bin/rar"), \
-             patch('subprocess.run', side_effect=mock_run):
+             patch('subprocess.Popen', side_effect=mock_popen):
             res = file_splitter.split_large_file(test_file, self.temp_root, self.log_fn, max_split_size=10)
             self.assertTrue(res.is_split)
             self.assertEqual(len(res.paths), 3)
@@ -144,16 +171,16 @@ class TestFileSplitter(unittest.TestCase):
         with open(test_file, "wb") as f:
             f.write(b"x" * 25)
 
-        def mock_run(cmd, *args, **kwargs):
+        def mock_popen(cmd, *args, **kwargs):
             temp_dir = os.path.dirname(cmd[-2])
             # rar strips trailing .rar from archive base before appending .partN.rar
             for i in range(1, 3):
                 with open(os.path.join(temp_dir, f"archive.part{i}.rar"), "wb") as f_rar:
                     f_rar.write(b"rarpart")
-            return MagicMock()
+            return _FakePopenProc(returncode=0)
 
         with patch('shutil.which', return_value="/usr/bin/rar"), \
-             patch('subprocess.run', side_effect=mock_run):
+             patch('subprocess.Popen', side_effect=mock_popen):
             res = file_splitter.split_large_file(test_file, self.temp_root, self.log_fn, max_split_size=10)
             self.assertTrue(res.is_split)
             self.assertEqual(len(res.paths), 3)
@@ -171,12 +198,52 @@ class TestFileSplitter(unittest.TestCase):
         with open(test_file, "wb") as f:
             f.write(b"x" * 25)
 
+        fake_proc = _FakePopenProc(poll_fn=lambda: None)
         with patch('shutil.which', return_value="/usr/bin/rar"), \
-             patch('subprocess.run', side_effect=subprocess.TimeoutExpired(cmd=[], timeout=10)):
+             patch('subprocess.Popen', return_value=fake_proc), \
+             patch('file_splitter.time.monotonic', side_effect=[0.0, 999999.0]):
             res = file_splitter.split_large_file(test_file, self.temp_root, self.log_fn, max_split_size=10)
+            self.assertTrue(fake_proc.terminated)
             self.assertTrue(res.is_split)
             self.assertEqual(len(res.paths), 4)
             self.assertTrue(res.paths[0].endswith(".part001"))
+
+    def test_split_large_file_rar_cancel_terminates_process_immediately(self):
+        test_file = os.path.join(self.temp_root, "large_rar_cancel.bin")
+        with open(test_file, "wb") as f:
+            f.write(b"x" * 25)
+
+        cancel_event = threading.Event()
+        holder = {}
+
+        def mock_popen(cmd, *args, **kwargs):
+            temp_dir = os.path.dirname(cmd[-2])
+            with open(os.path.join(temp_dir, "partial.part01.rar"), "wb") as f_rar:
+                f_rar.write(b"partial")
+
+            def poll_then_cancel():
+                if not cancel_event.is_set():
+                    cancel_event.set()
+                return None
+
+            proc = _FakePopenProc(poll_fn=poll_then_cancel)
+            holder["proc"] = proc
+            return proc
+
+        with patch('shutil.which', return_value="/usr/bin/rar"), \
+             patch('subprocess.Popen', side_effect=mock_popen):
+            with self.assertRaises(RuntimeError):
+                file_splitter.split_large_file(
+                    test_file,
+                    self.temp_root,
+                    self.log_fn,
+                    max_split_size=10,
+                    cancel_event=cancel_event
+                )
+
+        self.assertTrue(holder["proc"].terminated)
+        leftover = [d for d in os.listdir(self.temp_root) if d.startswith("watsup_temp_split_")]
+        self.assertEqual(leftover, [])
 
     def test_split_large_file_insufficient_disk_space_raises_enospc(self):
         test_file = os.path.join(self.temp_root, "large.bin")

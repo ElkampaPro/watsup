@@ -695,9 +695,12 @@ class TestCharacterization(unittest.TestCase):
             f.write(b"a" * 25)
         self.ui.max_split_size = 10
         try:
-            import subprocess
+            mock_proc = MagicMock()
+            mock_proc.poll.return_value = None
+            mock_proc.returncode = None
             with patch('shutil.which', return_value="/usr/bin/rar"), \
-                 patch('subprocess.run', side_effect=subprocess.TimeoutExpired(cmd=[], timeout=10)):
+                 patch('subprocess.Popen', return_value=mock_proc), \
+                 patch('file_splitter.time.monotonic', side_effect=[0.0, 999999.0]):
                 part_paths, is_split = self.ui.split_large_file(orig_file)
                 self.assertTrue(is_split)
                 self.assertEqual(len(part_paths), 4)
@@ -713,9 +716,11 @@ class TestCharacterization(unittest.TestCase):
             f.write(b"a" * 25)
         self.ui.max_split_size = 10
         try:
-            import subprocess
+            mock_proc = MagicMock()
+            mock_proc.poll.return_value = 1
+            mock_proc.returncode = 1
             with patch('shutil.which', return_value="/usr/bin/rar"), \
-                 patch('subprocess.run', side_effect=subprocess.CalledProcessError(1, cmd=[])):
+                 patch('subprocess.Popen', return_value=mock_proc):
                 part_paths, is_split = self.ui.split_large_file(orig_file)
                 self.assertTrue(is_split)
                 self.assertEqual(len(part_paths), 4)
@@ -1067,6 +1072,52 @@ class TestUiHardening(unittest.TestCase):
             self.ui.logout_action()
         mock_ask.assert_not_called()
         self.ui.make_api_request.assert_not_called()
+
+    def test_make_api_request_loopback_bypasses_http_proxy(self):
+        mock_opener = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = b'{"status": "connected"}'
+        mock_opener.open.return_value.__enter__.return_value = mock_resp
+
+        api_client._DIRECT_LOOPBACK_OPENER = None
+        try:
+            with patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:8888"}, clear=False), \
+                 patch("urllib.request.ProxyHandler", return_value="DIRECT_PROXY_HANDLER") as mock_proxy, \
+                 patch("urllib.request.build_opener", return_value=mock_opener) as mock_build:
+                res = api_client.make_api_request("/api/status", ipc_token="xyz")
+                self.assertEqual(res, {"status": "connected"})
+                mock_proxy.assert_called_once_with({})
+                mock_build.assert_called_once_with("DIRECT_PROXY_HANDLER")
+                mock_opener.open.assert_called_once()
+        finally:
+            api_client._DIRECT_LOOPBACK_OPENER = None
+
+    def test_refresh_contacts_sets_fetched_flag_and_logout_resets_last_status(self):
+        self.ui.recipient_combobox = MagicMock()
+        self.ui.recipient_var = MagicMock()
+        self.ui.recipient_var.get.return_value = ""
+        self.ui.logout_btn = MagicMock()
+        self.ui.refresh_contacts_btn = MagicMock()
+        self.ui.groups_synced = False
+        self.ui.contacts_fetched = False
+        self.ui.make_api_request = MagicMock(return_value=[{"id": "123@s.whatsapp.net", "name": "Alice"}])
+
+        self.ui.fetch_contacts_list(force=True)
+        self.assertTrue(self.ui.contacts_fetched)
+
+        def run_sync_thread(target=None, kwargs=None, daemon=None):
+            t = MagicMock()
+            t.start.side_effect = lambda: target(**(kwargs or {}))
+            return t
+
+        self.ui.connection_status = "connected"
+        self.ui.last_status = "connected"
+        self.ui.make_api_request = MagicMock(return_value={"success": True, "message": "Logged out successfully."})
+        with patch("ui.messagebox.askyesno", return_value=True), \
+             patch("threading.Thread", side_effect=run_sync_thread):
+            self.ui.logout_action()
+        self.assertEqual(self.ui.connection_status, "disconnected")
+        self.assertEqual(self.ui.last_status, "disconnected")
 
 if __name__ == '__main__':
     unittest.main()

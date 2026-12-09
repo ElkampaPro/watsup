@@ -702,9 +702,9 @@ class WatsUpUI:
                 if force:
                     self.log_message("Contacts & groups refreshed.")
 
-                # If the engine has completed group sync, we mark contacts as fully fetched
-                # to stop future polling of this endpoint.
-                if self.groups_synced:
+                # If we forced a manual refresh or the engine has completed group sync,
+                # mark contacts as fetched so idle polling does not refetch unnecessarily.
+                if force or self.groups_synced:
                     self.contacts_fetched = True
         finally:
             self.fetching_contacts = False
@@ -738,6 +738,7 @@ class WatsUpUI:
             res = self.make_api_request("/api/logout", data={}, timeout=10)
             if isinstance(res, dict) and res.get("success"):
                 self.connection_status = "disconnected"
+                self.last_status = "disconnected"
                 self.contacts_data = {}
                 self.contacts_fetched = False
                 self.groups_synced = False
@@ -936,9 +937,7 @@ class WatsUpUI:
 
     def post_transmission_ui(self, success, message):
         self.send_btn.config(text="Send via local disk stream")
-        self.send_btn.config(state="normal")
         self.browse_btn.config(state="normal")
-        self.remove_btn.config(state="normal")
         self.recipient_combobox.config(state="normal")
         if hasattr(self, "cancel_btn"):
             self.cancel_btn.config(text="Cancel", state="disabled")
@@ -950,15 +949,19 @@ class WatsUpUI:
 
         if success:
             self.update_progress_ui(100, "Upload Completed Successfully!", "100%")
-            messagebox.showinfo("Success", message, parent=self.root)
         elif "cancelled" in str(message).lower():
             self.update_progress_ui(0, "Upload Cancelled!", "0%")
-            messagebox.showinfo("Cancelled", message, parent=self.root)
         else:
             self.update_progress_ui(0, "Upload Failed!", "0%")
-            messagebox.showerror("Error", message, parent=self.root)
 
         self.validate_inputs()
+
+        if success:
+            messagebox.showinfo("Success", message, parent=self.root)
+        elif "cancelled" in str(message).lower():
+            messagebox.showinfo("Cancelled", message, parent=self.root)
+        else:
+            messagebox.showerror("Error", message, parent=self.root)
 
     def update_progress_ui(self, value, status_text, percent_text=""):
         self.progress_bar["value"] = value
