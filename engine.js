@@ -5,8 +5,20 @@
  * Exposes a secure localhost REST API to interface with local frontend wrappers.
  */
 
+const http = require('http');
+const https = require('https');
 const express = require('express');
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, getWAUploadToServer } = require('@whiskeysockets/baileys');
+const {
+    default: makeWASocket,
+    proto,
+    useMultiFileAuthState,
+    DisconnectReason,
+    fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion,
+    MEDIA_PATH_MAP,
+    DEFAULT_ORIGIN,
+    encodeBase64EncodedStringForUpload
+} = require('@whiskeysockets/baileys');
 const qrcodeTerminal = require('qrcode-terminal');
 const QRCode = require('qrcode');
 const fs = require('fs');
@@ -242,7 +254,7 @@ function isProtectedInternalPath(candidateRealPath, config = {}) {
     return false;
 }
 
-const FALLBACK_WA_VERSION = [2, 3000, 1057592915];
+const FALLBACK_WA_VERSION = [2, 3000, 1058093442];
 const VERSION_FETCH_TIMEOUT_MS = 10000;
 const RECONNECT_BASE_DELAY_MS = 3000;
 const RECONNECT_MAX_DELAY_MS = 30000;
@@ -260,6 +272,14 @@ function getReconnectDelayMs(attempt, baseDelayMs = RECONNECT_BASE_DELAY_MS, max
     return Math.min(baseDelayMs * Math.pow(2, safeAttempt), maxDelayMs);
 }
 
+function buildVersionFetchOptions(timeoutMs) {
+    const opts = { timeout: timeoutMs };
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        opts.signal = AbortSignal.timeout(timeoutMs);
+    }
+    return opts;
+}
+
 async function resolveWhatsAppVersion(deps = {}) {
     const {
         fetchWaWeb = fetchLatestWaWebVersion,
@@ -270,7 +290,7 @@ async function resolveWhatsAppVersion(deps = {}) {
     } = deps;
 
     try {
-        const waWeb = await fetchWaWeb({ timeout: timeoutMs });
+        const waWeb = await fetchWaWeb(buildVersionFetchOptions(timeoutMs));
         if (waWeb && waWeb.isLatest && isValidVersionTuple(waWeb.version)) {
             logger.log(`[Baileys] Dynamically fetched latest WA Web version: ${waWeb.version.join('.')} (source: wa-web, isLatest: true)`);
             return { version: waWeb.version, isLatest: true, source: 'wa-web' };
@@ -282,7 +302,7 @@ async function resolveWhatsAppVersion(deps = {}) {
     }
 
     try {
-        const baileys = await fetchBaileys({ timeout: timeoutMs });
+        const baileys = await fetchBaileys(buildVersionFetchOptions(timeoutMs));
         if (baileys && baileys.isLatest && isValidVersionTuple(baileys.version)) {
             logger.log(`[Baileys] Dynamically fetched latest WA Web version: ${baileys.version.join('.')} (source: baileys, isLatest: true)`);
             return { version: baileys.version, isLatest: true, source: 'baileys' };
@@ -321,6 +341,16 @@ function scheduleReconnect(delayMs) {
     }, delayMs);
 }
 
+const LIGHTWEIGHT_HISTORY_SYNC_TYPES = new Set([
+    proto?.HistorySync?.HistorySyncType?.INITIAL_BOOTSTRAP,
+    proto?.HistorySync?.HistorySyncType?.PUSH_NAME,
+    proto?.HistorySync?.HistorySyncType?.NON_BLOCKING_DATA
+].filter((v) => v !== undefined));
+
+function shouldSyncInitialHistoryMessage(notification) {
+    return Boolean(notification && LIGHTWEIGHT_HISTORY_SYNC_TYPES.has(notification.syncType));
+}
+
 /**
  * Spawns the raw WebSocket connection to WhatsApp Web servers
  */
@@ -355,9 +385,8 @@ async function connectToWhatsApp() {
         version: version,
         // Mimic an Android tablet / desktop on Linux for optimal and fast upload limits
         browser: ['Linux', 'Chrome', '120.0.0.0'],
-        printQRInTerminal: false, // We will custom print this to avoid overflow
         syncFullHistory: false,   // Do not sync history to conserve system RAM
-        shouldSyncHistoryMessage: () => false,
+        shouldSyncHistoryMessage: shouldSyncInitialHistoryMessage,
         // Sending files and fetching groups do not need the optional props,
         // blocklist and privacy queries that can time out during startup.
         fireInitQueries: false,
@@ -420,6 +449,11 @@ async function connectToWhatsApp() {
                 try { fs.unlinkSync(qrFile); } catch (e) {}
             }
 
+            if (isShuttingDown) {
+                console.log('[Baileys] Socket closed during shutdown.');
+                return;
+            }
+
             if (shouldReconnect) {
                 const retryDelayMs = getReconnectDelayMs(consecutiveDisconnects);
                 consecutiveDisconnects += 1;
@@ -469,6 +503,7 @@ async function connectToWhatsApp() {
             if (contact && contact.id) {
                 // Ignore groups in standard contacts catalog syncing to avoid duplicate styling
                 if (contact.id.endsWith('@g.us')) continue;
+                if (!formatJid(contact.id)) continue;
 
                 const rawName = contact.name || contact.notify || contact.verifiedName || null;
                 if (rawName) {
@@ -492,7 +527,7 @@ async function connectToWhatsApp() {
         if (chats) {
             let updated = false;
             for (const chat of chats) {
-                if (chat && chat.id && !contactsMap.has(chat.id)) {
+                if (chat && chat.id && formatJid(chat.id) && !contactsMap.has(chat.id)) {
                     const isGroup = chat.id.endsWith('@g.us');
                     const prefix = isGroup ? '👥 [Group] ' : '👤 ';
                     const rawName = chat.name || chat.notify || (isGroup ? 'Unnamed Group' : `+${chat.id.split('@')[0]}`);
@@ -515,12 +550,26 @@ async function connectToWhatsApp() {
     });
 }
 
-function createTrackedUpload({ sock: targetSock, signal, logger = console, onProgress, createUpload = getWAUploadToServer }) {
-    return async (encFilePath, uploadOpts) => {
+const NEWSLETTER_MEDIA_PATHS = {
+    audio: '/newsletter/newsletter-audio',
+    gif: '/newsletter/newsletter-gif',
+    image: '/newsletter/newsletter-image',
+    ptt: '/newsletter/newsletter-ptt',
+    ptv: '/newsletter/newsletter-ptv',
+    sticker: '/newsletter/newsletter-sticker',
+    video: '/newsletter/newsletter-video'
+};
+
+function createCancelledUploadError() {
+    const abortErr = new Error('Upload cancelled by user.');
+    abortErr.code = 'ERR_UPLOAD_CANCELLED';
+    return abortErr;
+}
+
+function createTrackedUpload({ sock: targetSock, signal, logger = console, onProgress, protocol = 'https:' }) {
+    return async (encFilePath, { mediaType, fileEncSha256B64, timeoutMs, newsletter } = {}) => {
         if (signal?.aborted) {
-            const abortErr = new Error('Upload cancelled by user.');
-            abortErr.code = 'ERR_UPLOAD_CANCELLED';
-            throw abortErr;
+            throw createCancelledUploadError();
         }
 
         let encTotalBytes = 0;
@@ -530,64 +579,229 @@ function createTrackedUpload({ sock: targetSock, signal, logger = console, onPro
             encTotalBytes = 0;
         }
 
-        const uploadStart = Date.now();
-        let lastLoggedPct = -1;
+        const mediaPath = (newsletter ? NEWSLETTER_MEDIA_PATHS[mediaType] : undefined) ?? MEDIA_PATH_MAP[mediaType];
+        if (typeof mediaPath !== 'string') {
+            throw new Error(`Unsupported media type for upload: ${mediaType}`);
+        }
 
-        const waUpload = createUpload({
-            customUploadHosts: [],
-            fetchAgent: undefined,
-            logger,
-            options: {
-                signal,
-                onUploadProgress: (evt) => {
-                    const rawLoaded = Number(evt?.loaded || 0);
-                    const loaded = encTotalBytes > 0 ? Math.min(rawLoaded, encTotalBytes) : rawLoaded;
-                    const elapsedSec = Math.max((Date.now() - uploadStart) / 1000, 0.001);
-                    const speedBytesPerSec = Math.round(loaded / elapsedSec);
-                    const remainingBytes = encTotalBytes > 0 ? Math.max(encTotalBytes - loaded, 0) : 0;
-                    const etaSeconds = (encTotalBytes > 0 && speedBytesPerSec > 0)
-                        ? Math.round(remainingBytes / speedBytesPerSec)
-                        : null;
-                    const percentage = encTotalBytes > 0
-                        ? Math.min(Math.round((loaded / encTotalBytes) * 100), 99)
-                        : 0;
-                    const phase = (encTotalBytes > 0 && loaded >= encTotalBytes)
-                        ? 'awaiting_confirmation'
-                        : 'uploading';
+        let uploadInfo = await targetSock.refreshMediaConn(false);
+        const encodedHash = encodeBase64EncodedStringForUpload(fileEncSha256B64);
 
-                    if (typeof onProgress === 'function') {
-                        onProgress({
-                            loaded,
-                            total: encTotalBytes,
-                            percentage,
-                            speedBytesPerSec,
-                            etaSeconds,
-                            phase
-                        });
+        const streamUploadToUrl = (urlStr, redirectCount = 0) => {
+            if (redirectCount > 5) {
+                return Promise.reject(new Error('Too many redirects'));
+            }
+            if (signal?.aborted) {
+                return Promise.reject(createCancelledUploadError());
+            }
+
+            const parsedUrl = new URL(urlStr);
+            const isHttp = parsedUrl.protocol === 'http:';
+            const httpMod = isHttp ? http : https;
+
+            return new Promise((resolve, reject) => {
+                let settled = false;
+                let loaded = 0;
+                const uploadStart = Date.now();
+                let lastLoggedPct = -1;
+                let readStream = null;
+                let meterStream = null;
+                let req = null;
+
+                const cleanup = () => {
+                    if (signal && onAbortHandler) {
+                        signal.removeEventListener('abort', onAbortHandler);
+                    }
+                };
+
+                const finishResolve = (val) => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    resolve(val);
+                };
+
+                const finishReject = (err) => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    if (readStream && !readStream.destroyed) {
+                        try { readStream.destroy(); } catch (e) {}
+                    }
+                    if (meterStream && !meterStream.destroyed) {
+                        try { meterStream.destroy(); } catch (e) {}
+                    }
+                    if (req && !req.destroyed) {
+                        try { req.destroy(); } catch (e) {}
+                    }
+                    reject(err);
+                };
+
+                const onAbortHandler = () => {
+                    finishReject(createCancelledUploadError());
+                };
+
+                if (signal) {
+                    signal.addEventListener('abort', onAbortHandler, { once: true });
+                }
+
+                const port = parsedUrl.port || (isHttp ? 80 : 443);
+                req = httpMod.request({
+                    hostname: parsedUrl.hostname,
+                    port,
+                    path: parsedUrl.pathname + parsedUrl.search,
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/octet-stream',
+                        Origin: DEFAULT_ORIGIN,
+                        'Content-Length': encTotalBytes
+                    },
+                    timeout: timeoutMs || 180000
+                }, (res) => {
+                    if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+                        res.resume();
+                        let nextUrl;
+                        try {
+                            nextUrl = new URL(res.headers.location, urlStr).toString();
+                        } catch (urlErr) {
+                            finishReject(urlErr);
+                            return;
+                        }
+                        settled = true;
+                        cleanup();
+                        if (readStream && !readStream.destroyed) {
+                            try { readStream.destroy(); } catch (e) {}
+                        }
+                        if (meterStream && !meterStream.destroyed) {
+                            try { meterStream.destroy(); } catch (e) {}
+                        }
+                        streamUploadToUrl(nextUrl, redirectCount + 1).then(resolve, reject);
+                        return;
                     }
 
-                    const rounded = Math.floor(percentage / 10) * 10;
-                    if (rounded > lastLoggedPct) {
-                        const mbLoaded = (loaded / (1024 * 1024)).toFixed(2);
-                        const mbTotal = (encTotalBytes / (1024 * 1024)).toFixed(2);
-                        const mbPerSec = (speedBytesPerSec / (1024 * 1024)).toFixed(2);
-                        logger.log(`[Pipeline] Uploaded ${rounded}% (${mbLoaded} MB / ${mbTotal} MB @ ${mbPerSec} MB/s)`);
-                        lastLoggedPct = rounded;
+                    let body = '';
+                    res.on('data', (chunk) => {
+                        body += chunk;
+                    });
+                    res.on('end', () => {
+                        if (res.statusCode && res.statusCode >= 400) {
+                            const statusErr = new Error(`Upload host returned HTTP ${res.statusCode}`);
+                            statusErr.statusCode = res.statusCode;
+                            finishReject(statusErr);
+                            return;
+                        }
+                        try {
+                            finishResolve(body ? JSON.parse(body) : undefined);
+                        } catch (parseErr) {
+                            finishResolve(undefined);
+                        }
+                    });
+                    res.on('error', finishReject);
+                });
+
+                req.on('error', finishReject);
+                req.on('timeout', () => {
+                    finishReject(new Error('Upload timeout'));
+                });
+                req.on('close', () => {
+                    if (readStream && !readStream.readableEnded && !readStream.destroyed) {
+                        try { readStream.destroy(); } catch (e) {}
                     }
+                    if (meterStream && !meterStream.destroyed) {
+                        try { meterStream.destroy(); } catch (e) {}
+                    }
+                });
+
+                readStream = fs.createReadStream(encFilePath, { highWaterMark: 256 * 1024 });
+                meterStream = new Transform({
+                    transform(chunk, encoding, callback) {
+                        loaded = encTotalBytes > 0 ? Math.min(loaded + chunk.length, encTotalBytes) : loaded + chunk.length;
+                        const elapsedSec = Math.max((Date.now() - uploadStart) / 1000, 0.001);
+                        const speedBytesPerSec = Math.round(loaded / elapsedSec);
+                        const remainingBytes = encTotalBytes > 0 ? Math.max(encTotalBytes - loaded, 0) : 0;
+                        const etaSeconds = (encTotalBytes > 0 && speedBytesPerSec > 0)
+                            ? Math.round(remainingBytes / speedBytesPerSec)
+                            : null;
+                        const percentage = encTotalBytes > 0
+                            ? Math.min(Math.round((loaded / encTotalBytes) * 100), 99)
+                            : 0;
+                        const phase = (encTotalBytes > 0 && loaded >= encTotalBytes)
+                            ? 'awaiting_confirmation'
+                            : 'uploading';
+
+                        if (typeof onProgress === 'function') {
+                            onProgress({
+                                loaded,
+                                total: encTotalBytes,
+                                percentage,
+                                speedBytesPerSec,
+                                etaSeconds,
+                                phase
+                            });
+                        }
+
+                        const rounded = Math.floor(percentage / 10) * 10;
+                        if (rounded > lastLoggedPct) {
+                            const mbLoaded = (loaded / (1024 * 1024)).toFixed(2);
+                            const mbTotal = (encTotalBytes / (1024 * 1024)).toFixed(2);
+                            const mbPerSec = (speedBytesPerSec / (1024 * 1024)).toFixed(2);
+                            if (typeof logger?.log === 'function') {
+                                logger.log(`[Pipeline] Uploaded ${rounded}% (${mbLoaded} MB / ${mbTotal} MB @ ${mbPerSec} MB/s)`);
+                            }
+                            lastLoggedPct = rounded;
+                        }
+
+                        this.push(chunk);
+                        callback();
+                    }
+                });
+
+                readStream.on('error', finishReject);
+                meterStream.on('error', finishReject);
+                readStream.pipe(meterStream).pipe(req);
+            });
+        };
+
+        const hosts = Array.isArray(uploadInfo?.hosts) ? [...uploadInfo.hosts] : [];
+        let urls;
+        for (const hostEntry of hosts) {
+            const hostname = hostEntry?.hostname;
+            if (!hostname) continue;
+            if (signal?.aborted) {
+                throw createCancelledUploadError();
+            }
+
+            const auth = encodeURIComponent(uploadInfo?.auth || '');
+            const url = `${protocol}//${hostname}${mediaPath}/${encodedHash}?auth=${auth}&token=${encodedHash}`;
+            try {
+                const result = await streamUploadToUrl(url);
+                if (result?.url || result?.direct_path) {
+                    urls = {
+                        mediaUrl: result.url,
+                        directPath: result.direct_path,
+                        meta_hmac: result.meta_hmac,
+                        fbid: result.fbid,
+                        ts: result.ts,
+                        ...(typeof result.handle === 'string' && result.handle ? { handle: result.handle } : {})
+                    };
+                    break;
+                }
+                uploadInfo = await targetSock.refreshMediaConn(true);
+                throw new Error(`Upload failed on ${hostname}: empty response payload`);
+            } catch (err) {
+                if (signal?.aborted || err?.code === 'ERR_UPLOAD_CANCELLED') {
+                    throw err?.code === 'ERR_UPLOAD_CANCELLED' ? err : createCancelledUploadError();
+                }
+                if (typeof logger?.warn === 'function') {
+                    logger.warn(`[Pipeline] Upload attempt failed on ${hostname}: ${formatErrorBriefly(err)}`);
                 }
             }
-        }, targetSock.refreshMediaConn);
-
-        try {
-            return await waUpload(encFilePath, uploadOpts);
-        } catch (err) {
-            if (signal?.aborted) {
-                const abortErr = new Error('Upload cancelled by user.');
-                abortErr.code = 'ERR_UPLOAD_CANCELLED';
-                throw abortErr;
-            }
-            throw err;
         }
+
+        if (!urls) {
+            throw new Error('Media upload failed on all hosts');
+        }
+        return urls;
     };
 }
 
@@ -1058,6 +1272,7 @@ module.exports = {
     createTrackedUpload,
     fetchGroupsList,
     resolveWhatsAppVersion,
+    shouldSyncInitialHistoryMessage,
     getReconnectDelayMs,
     FALLBACK_WA_VERSION,
     sanitizePayload,

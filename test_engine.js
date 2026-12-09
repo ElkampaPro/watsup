@@ -5,6 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
+const { proto } = require('@whiskeysockets/baileys');
 
 const {
     createApp,
@@ -18,6 +19,7 @@ const {
     createTrackedUpload,
     fetchGroupsList,
     resolveWhatsAppVersion,
+    shouldSyncInitialHistoryMessage,
     getReconnectDelayMs,
     FALLBACK_WA_VERSION,
     createSanitizedLogger,
@@ -447,6 +449,14 @@ test('formatErrorBriefly redacts keys, sessions, tokens, and raw buffers', () =>
     const err2 = { name: 'BaileysError', message: 'Failed to write session state', statusCode: 403, code: 'WRITE_FAIL' };
     const brief2 = formatErrorBriefly(err2);
     assert.equal(brief2, '[BaileysError] Failed to write [REDACTED_SESSION] state (Status: 403) (Code: WRITE_FAIL)');
+
+    const errWithNumData = { name: 'Error', message: 'bad-request', output: { statusCode: 500 }, data: 400 };
+    assert.equal(formatErrorBriefly(errWithNumData), '[Error] bad-request (Status: 500) (Data: 400)');
+
+    const errWithStrData = { name: 'Error', message: 'fail', data: 'bad token for 68337409228891@lid' };
+    const briefStrData = formatErrorBriefly(errWithStrData);
+    assert.match(briefStrData, /\(Data: bad \[REDACTED_TOKEN\] for \[REDACTED_JID\]\)$/);
+    assert.ok(!briefStrData.includes('68337409228891@lid'));
 });
 
 
@@ -991,7 +1001,8 @@ test('resolveWhatsAppVersion prefers live WA Web version when isLatest is true',
         logger: mockLogger
     });
 
-    assert.deepEqual(waWebCalledWith, { timeout: 10000 });
+    assert.equal(waWebCalledWith.timeout, 10000);
+    assert.ok(waWebCalledWith.signal instanceof AbortSignal, 'resolveWhatsAppVersion must pass AbortSignal timeout for fetch compatibility');
     assert.equal(baileysCalled, false);
     assert.deepEqual(result, {
         version: [2, 3000, 1057592915],
@@ -1164,6 +1175,7 @@ test('sanitizePayload handles circular references and redacts expanded sensitive
         cookie: 'session=abc',
         secret: 'top-secret',
         password: 'hunter2',
+        lidMessage: 'peer from 68337409228891@lid failed',
         safe: 'visible'
     };
     payload.self = payload;
@@ -1173,6 +1185,7 @@ test('sanitizePayload handles circular references and redacts expanded sensitive
     assert.equal(sanitized.cookie, '[REDACTED_COOKIE]');
     assert.equal(sanitized.secret, '[REDACTED_SECRET]');
     assert.equal(sanitized.password, '[REDACTED_PASSWORD]');
+    assert.equal(sanitized.lidMessage, 'peer from [REDACTED_JID] failed');
     assert.equal(sanitized.safe, 'visible');
     assert.equal(sanitized.self, '[REDACTED_CIRCULAR]');
 });
@@ -1241,42 +1254,146 @@ test('POST /api/cancel aborts an active upload and releases send lock', async ()
     }
 });
 
-test('createTrackedUpload reports live network speed, ETA, percentage, and respects AbortSignal', async () => {
+test('createTrackedUpload streams over HTTP with live progress, host fallback, and AbortSignal cancellation', async () => {
     const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'watsup-tracked-upload-'));
     const encFile = path.join(tempDirectory, 'enc.bin');
     const totalBytes = 1024 * 1024;
     fs.writeFileSync(encFile, Buffer.alloc(totalBytes, 1));
 
+    const capturedRequests = [];
+    const failingHandler = (req, res) => {
+        req.resume();
+        res.statusCode = 500;
+        res.end('fail');
+    };
+    const successHandler = (req, res) => {
+        let receivedBytes = 0;
+        req.on('data', (chunk) => {
+            receivedBytes += chunk.length;
+        });
+        req.on('end', () => {
+            capturedRequests.push({
+                method: req.method,
+                url: req.url,
+                headers: req.headers,
+                receivedBytes
+            });
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({
+                url: 'https://mmg.whatsapp.net/v/t62/test',
+                direct_path: '/v/t62/test',
+                meta_hmac: 'hmac123',
+                fbid: 'fbid123',
+                ts: 1700000000,
+                handle: 'handle-xyz'
+            }));
+        });
+    };
+
+    let slowSocket = null;
+    const stallHandler = (req, res) => {
+        slowSocket = req.socket;
+        req.on('data', () => {});
+        // Keep response open until aborted
+    };
+
+    const failingListener = await listen(failingHandler);
+    const successListener = await listen(successHandler);
+    const stallListener = await listen(stallHandler);
+
     try {
+        const refreshCalls = [];
         const ac = new AbortController();
         const updates = [];
         const trackedUpload = createTrackedUpload({
-            sock: { refreshMediaConn: async () => ({}) },
+            sock: {
+                refreshMediaConn: async (force) => {
+                    refreshCalls.push(force);
+                    return {
+                        auth: 'auth+token/1',
+                        hosts: [
+                            { hostname: `127.0.0.1:${failingListener.port}` },
+                            { hostname: `127.0.0.1:${successListener.port}` }
+                        ]
+                    };
+                }
+            },
             signal: ac.signal,
-            logger: { log() {} },
-            onProgress: (p) => updates.push(p),
-            createUpload: (cfg) => async () => {
-                assert.equal(cfg.options.signal, ac.signal);
-                cfg.options.onUploadProgress({ loaded: 512 * 1024 });
-                return { mediaUrl: 'https://mmg.whatsapp.net/test', directPath: '/test' };
-            }
+            protocol: 'http:',
+            logger: { log() {}, warn() {} },
+            onProgress: (p) => updates.push(p)
         });
 
-        const result = await trackedUpload(encFile, { mediaType: 'document', fileEncSha256B64: 'abc', timeoutMs: 1000 });
-        assert.equal(result.mediaUrl, 'https://mmg.whatsapp.net/test');
-        assert.equal(updates.length, 1);
-        assert.equal(updates[0].percentage, 50);
-        assert.equal(updates[0].total, totalBytes);
-        assert.equal(updates[0].phase, 'uploading');
-        assert.ok(updates[0].speedBytesPerSec > 0);
-        assert.ok(updates[0].etaSeconds >= 0);
+        const result = await trackedUpload(encFile, {
+            mediaType: 'document',
+            fileEncSha256B64: 'abc+/==',
+            timeoutMs: 5000
+        });
 
+        assert.deepEqual(refreshCalls, [false]);
+        assert.equal(capturedRequests.length, 1);
+        assert.equal(capturedRequests[0].method, 'POST');
+        assert.match(capturedRequests[0].url, /^\/mms\/document\/abc-_\?auth=auth%2Btoken%2F1&token=abc-_$/);
+        assert.equal(capturedRequests[0].headers['origin'], 'https://web.whatsapp.com');
+        assert.equal(capturedRequests[0].headers['content-type'], 'application/octet-stream');
+        assert.equal(capturedRequests[0].headers['content-length'], String(totalBytes));
+        assert.equal(capturedRequests[0].receivedBytes, totalBytes);
+
+        assert.deepEqual(result, {
+            mediaUrl: 'https://mmg.whatsapp.net/v/t62/test',
+            directPath: '/v/t62/test',
+            meta_hmac: 'hmac123',
+            fbid: 'fbid123',
+            ts: 1700000000,
+            handle: 'handle-xyz'
+        });
+
+        assert.ok(updates.length >= 1, 'Expected at least one live upload progress update');
+        const lastUpdate = updates[updates.length - 1];
+        assert.equal(lastUpdate.loaded, totalBytes);
+        assert.equal(lastUpdate.total, totalBytes);
+        assert.equal(lastUpdate.phase, 'awaiting_confirmation');
+        assert.equal(lastUpdate.percentage, 99);
+        assert.ok(lastUpdate.speedBytesPerSec > 0);
+        assert.ok(lastUpdate.etaSeconds >= 0);
+
+        // Pre-aborted signal must fail immediately with ERR_UPLOAD_CANCELLED
         ac.abort();
         await assert.rejects(
             () => trackedUpload(encFile, { mediaType: 'document', fileEncSha256B64: 'abc', timeoutMs: 1000 }),
             (err) => err && err.code === 'ERR_UPLOAD_CANCELLED'
         );
+
+        // Mid-request abort must cancel in-flight request with ERR_UPLOAD_CANCELLED
+        const midAbort = new AbortController();
+        const midUpload = createTrackedUpload({
+            sock: {
+                refreshMediaConn: async () => ({
+                    auth: 'auth2',
+                    hosts: [{ hostname: `127.0.0.1:${stallListener.port}` }]
+                })
+            },
+            signal: midAbort.signal,
+            protocol: 'http:',
+            logger: { log() {}, warn() {} },
+            onProgress: (p) => {
+                if (p.loaded >= totalBytes && !midAbort.signal.aborted) {
+                    midAbort.abort();
+                }
+            }
+        });
+
+        await assert.rejects(
+            () => midUpload(encFile, { mediaType: 'document', fileEncSha256B64: 'abc', timeoutMs: 5000 }),
+            (err) => err && err.code === 'ERR_UPLOAD_CANCELLED'
+        );
     } finally {
+        if (slowSocket && !slowSocket.destroyed) {
+            try { slowSocket.destroy(); } catch (e) {}
+        }
+        await closeServer(failingListener.server);
+        await closeServer(successListener.server);
+        await closeServer(stallListener.server);
         fs.rmSync(tempDirectory, { recursive: true, force: true });
     }
 });
@@ -1303,4 +1420,20 @@ test('GET /api/contacts?refresh=1 triggers forced group sync', async () => {
     } finally {
         await closeServer(listener.server);
     }
+});
+
+test('shouldSyncInitialHistoryMessage allows only lightweight LID-mapping sync types', () => {
+    const { HistorySyncType } = proto.HistorySync;
+    assert.equal(shouldSyncInitialHistoryMessage({ syncType: HistorySyncType.INITIAL_BOOTSTRAP }), true);
+    assert.equal(shouldSyncInitialHistoryMessage({ syncType: HistorySyncType.PUSH_NAME }), true);
+    assert.equal(shouldSyncInitialHistoryMessage({ syncType: HistorySyncType.NON_BLOCKING_DATA }), true);
+
+    assert.equal(shouldSyncInitialHistoryMessage({ syncType: HistorySyncType.RECENT }), false);
+    assert.equal(shouldSyncInitialHistoryMessage({ syncType: HistorySyncType.FULL }), false);
+    assert.equal(shouldSyncInitialHistoryMessage({ syncType: HistorySyncType.ON_DEMAND }), false);
+    assert.equal(shouldSyncInitialHistoryMessage({ syncType: HistorySyncType.INITIAL_STATUS_V3 }), false);
+
+    assert.equal(shouldSyncInitialHistoryMessage({}), false);
+    assert.equal(shouldSyncInitialHistoryMessage(null), false);
+    assert.equal(shouldSyncInitialHistoryMessage(undefined), false);
 });

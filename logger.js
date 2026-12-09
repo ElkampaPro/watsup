@@ -1,16 +1,29 @@
 const pino = require('pino');
 
+function redactBriefText(text) {
+    let sanitized = String(text);
+    sanitized = sanitized.replace(/[a-fA-F0-9]{64}/g, '[REDACTED_HEX_64]');
+    sanitized = sanitized.replace(/(?:session|token|qr|key)/gi, (m) => `[REDACTED_${m.toUpperCase()}]`);
+    sanitized = sanitized.replace(/\b\d{5,20}@(s\.whatsapp\.net|g\.us|c\.us|lid)\b/g, '[REDACTED_JID]');
+    return sanitized;
+}
+
 function formatErrorBriefly(err) {
     if (!err) return 'Unknown error';
-    let message = err.message || String(err);
-    message = message.replace(/[a-fA-F0-9]{64}/g, '[REDACTED_HEX_64]');
-    message = message.replace(/(?:session|token|qr|key)/gi, (m) => `[REDACTED_${m.toUpperCase()}]`);
+    const message = redactBriefText(err.message || String(err));
     const errorType = err.name || 'Error';
     const statusCode = err.statusCode || (err.output && err.output.statusCode) || '';
     const code = err.code || '';
     let brief = `[${errorType}] ${message}`;
     if (statusCode) brief += ` (Status: ${statusCode})`;
     if (code) brief += ` (Code: ${code})`;
+    if (err.data !== undefined && err.data !== null) {
+        if (typeof err.data === 'number' && Number.isFinite(err.data)) {
+            brief += ` (Data: ${err.data})`;
+        } else if (typeof err.data === 'string' && err.data.trim().length > 0 && err.data.length <= 64) {
+            brief += ` (Data: ${redactBriefText(err.data.trim())})`;
+        }
+    }
     return brief;
 }
 
@@ -85,7 +98,7 @@ function sanitizePayload(val, depth = 0, seen = new WeakSet()) {
         msg = msg.replace(/(?:session|token|qr|key)/gi, (m) => `[REDACTED_${m.toUpperCase()}]`);
         msg = msg.replace(/node\.content/gi, '[REDACTED_NODE_CONTENT]');
         msg = msg.replace(/Buffer\s*<[a-fA-F0-9\s]*>/gi, '[REDACTED_BUFFER]');
-        msg = msg.replace(/\b\d{5,20}@(s\.whatsapp\.net|g\.us|c\.us)\b/g, '[REDACTED_JID]');
+        msg = msg.replace(/\b\d{5,20}@(s\.whatsapp\.net|g\.us|c\.us|lid)\b/g, '[REDACTED_JID]');
         return msg;
     }
 
