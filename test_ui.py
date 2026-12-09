@@ -995,5 +995,78 @@ class TestUiHardening(unittest.TestCase):
         self.assertEqual(self.ui.contacts_data, {})
         self.assertEqual(self.ui.connection_status, "disconnected")
 
+    def test_make_api_request_empty_dict_uses_post_and_none_uses_get(self):
+        mock_opener = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = b'{"success": true}'
+        mock_opener.open.return_value.__enter__.return_value = mock_resp
+
+        res_post = api_client.make_api_request(
+            "/api/logout",
+            data={},
+            ipc_token="xyz",
+            opener=mock_opener
+        )
+        self.assertEqual(res_post, {"success": True})
+        post_req = mock_opener.open.call_args[0][0]
+        self.assertEqual(post_req.get_method(), "POST")
+        self.assertEqual(post_req.data, b"{}")
+        self.assertEqual(post_req.headers.get("Content-type"), "application/json")
+        self.assertEqual(post_req.headers.get("X-watsup-token"), "xyz")
+
+        mock_opener.open.reset_mock()
+        res_get = api_client.make_api_request(
+            "/api/status",
+            data=None,
+            ipc_token="xyz",
+            opener=mock_opener
+        )
+        self.assertEqual(res_get, {"success": True})
+        get_req = mock_opener.open.call_args[0][0]
+        self.assertEqual(get_req.get_method(), "GET")
+        self.assertIsNone(get_req.data)
+
+    def test_logout_enabled_while_engine_online_and_blocked_when_offline(self):
+        self.ui.recipient_var = MagicMock()
+        self.ui.recipient_var.get.return_value = ""
+        self.ui.queue_tree = MagicMock()
+        self.ui.queue_tree.selection.return_value = ()
+        self.ui.send_btn = MagicMock()
+        self.ui.browse_btn = MagicMock()
+        self.ui.remove_btn = MagicMock()
+        self.ui.refresh_contacts_btn = MagicMock()
+        self.ui.logout_btn = MagicMock()
+        self.ui.make_api_request = MagicMock(return_value={"success": True, "message": "Forced session wipe completed."})
+
+        def run_sync_thread(target=None, kwargs=None, daemon=None):
+            t = MagicMock()
+            t.start.side_effect = lambda: target(**(kwargs or {}))
+            return t
+
+        for online_state in ("connecting", "disconnected"):
+            self.ui.connection_status = online_state
+            self.ui.upload_active = False
+            self.ui.logout_btn.config.reset_mock()
+            self.ui.refresh_contacts_btn.config.reset_mock()
+            WatsUpUI.validate_inputs(self.ui)
+            self.ui.logout_btn.config.assert_called_with(state="normal")
+            self.ui.refresh_contacts_btn.config.assert_called_with(state="disabled")
+
+            self.ui.make_api_request.reset_mock()
+            with patch("ui.messagebox.askyesno", return_value=True), \
+                 patch("threading.Thread", side_effect=run_sync_thread):
+                self.ui.logout_action()
+            self.ui.make_api_request.assert_called_once_with("/api/logout", data={}, timeout=10)
+
+        self.ui.connection_status = "offline"
+        self.ui.make_api_request.reset_mock()
+        self.ui.logout_btn.config.reset_mock()
+        WatsUpUI.validate_inputs(self.ui)
+        self.ui.logout_btn.config.assert_called_with(state="disabled")
+        with patch("ui.messagebox.askyesno", return_value=True) as mock_ask:
+            self.ui.logout_action()
+        mock_ask.assert_not_called()
+        self.ui.make_api_request.assert_not_called()
+
 if __name__ == '__main__':
     unittest.main()

@@ -396,6 +396,9 @@ async function connectToWhatsApp() {
     });
 
     sock.ev.on('creds.update', async () => {
+        if (myGeneration !== currentSocketGeneration) {
+            return;
+        }
         try {
             await saveCreds();
             enforceSecurePermissions(authDir);
@@ -940,23 +943,50 @@ function createApp(config = {}) {
         res.json(list);
     });
 
+    const logoutTimeoutMs = typeof config.logoutTimeoutMs === 'number' ? config.logoutTimeoutMs : 5000;
+
     app.post('/api/logout', async (req, res) => {
         console.log('[Server] Processing logout call.');
         const currentSock = getActiveSock();
-        try {
-            if (currentSock && typeof currentSock.logout === 'function') {
-                await currentSock.logout();
+        let logoutTimer = null;
+        let timedOut = false;
+
+        const finalizeLocalReset = () => {
+            if (onLogout) onLogout();
+            if (currentSock && typeof currentSock.end === 'function') {
+                try { currentSock.end(); } catch (e) {}
             }
             clearAuth();
             Object.assign(activeState, { status: 'disconnected', userInfo: null, qrAvailable: false, groupsSynced: false });
-            if (onLogout) onLogout();
+        };
+
+        try {
+            if (currentSock && typeof currentSock.logout === 'function') {
+                await Promise.race([
+                    Promise.resolve(currentSock.logout()),
+                    new Promise((_, reject) => {
+                        logoutTimer = setTimeout(() => {
+                            timedOut = true;
+                            reject(new Error('Logout request timed out'));
+                        }, logoutTimeoutMs);
+                        if (typeof logoutTimer.unref === 'function') {
+                            logoutTimer.unref();
+                        }
+                    })
+                ]);
+            }
+            finalizeLocalReset();
             res.json({ success: true, message: 'Logged out successfully.' });
         } catch (err) {
-            console.error('[Server] Error handling clean logout:', err);
-            clearAuth();
-            Object.assign(activeState, { status: 'disconnected', userInfo: null, qrAvailable: false, groupsSynced: false });
-            if (onLogout) onLogout();
+            const label = timedOut ? '[Server] Logout timed out cleanly; forcing local wipe:' : '[Server] Error handling clean logout:';
+            console.error(label, formatErrorBriefly(err));
+            finalizeLocalReset();
             res.json({ success: true, message: 'Forced session wipe completed.' });
+        } finally {
+            if (logoutTimer) {
+                clearTimeout(logoutTimer);
+                logoutTimer = null;
+            }
         }
     });
 
@@ -1204,6 +1234,11 @@ function startEngine() {
         connectionState,
         getSock: () => sock,
         onLogout: () => {
+            currentSocketGeneration += 1;
+            if (sock && typeof sock.end === 'function') {
+                try { sock.end(); } catch (e) {}
+            }
+            sock = null;
             consecutiveDisconnects = 0;
             scheduleReconnect(RECONNECT_BASE_DELAY_MS);
         }

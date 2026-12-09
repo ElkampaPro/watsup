@@ -29,8 +29,8 @@ def make_api_request(
     """
     url = f"{base_url}{path}"
     try:
-        req_data = json.dumps(data).encode('utf-8') if data else None
-        headers = {'Content-Type': 'application/json'} if data else {}
+        req_data = json.dumps(data).encode('utf-8') if data is not None else None
+        headers = {'Content-Type': 'application/json'} if data is not None else {}
         if ipc_token:
             headers['X-WatsUp-Token'] = ipc_token
 

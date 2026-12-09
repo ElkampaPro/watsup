@@ -431,7 +431,8 @@ class WatsUpUI:
         if hasattr(self, "refresh_contacts_btn"):
             self.refresh_contacts_btn.config(state="normal" if (is_connected and not self.upload_active) else "disabled")
         if hasattr(self, "logout_btn"):
-            self.logout_btn.config(state="normal" if (is_connected and not self.upload_active) else "disabled")
+            is_engine_online = self.connection_status != "offline"
+            self.logout_btn.config(state="normal" if (is_engine_online and not self.upload_active) else "disabled")
 
         selected = self.queue_tree.selection()
         if selected and len(self.selected_files) > 0 and not self.upload_active:
@@ -717,7 +718,7 @@ class WatsUpUI:
         threading.Thread(target=self.fetch_contacts_list, kwargs={"force": True}, daemon=True).start()
 
     def logout_action(self):
-        if self.connection_status != "connected" or self.upload_active:
+        if self.connection_status == "offline" or self.upload_active:
             return
         confirmed = messagebox.askyesno(
             "Confirm Logout",

@@ -1437,3 +1437,48 @@ test('shouldSyncInitialHistoryMessage allows only lightweight LID-mapping sync t
     assert.equal(shouldSyncInitialHistoryMessage(null), false);
     assert.equal(shouldSyncInitialHistoryMessage(undefined), false);
 });
+
+test('POST /api/logout times out hanging sock.logout(), ends socket, calls onLogout before deleteAuthFolder, and resets state', async () => {
+    const token = 'b'.repeat(64);
+    const callOrder = [];
+    const state = {
+        status: 'connected',
+        userInfo: { id: '12345@s.whatsapp.net' },
+        qrAvailable: true,
+        groupsSynced: true
+    };
+
+    const mockSock = {
+        logout: () => new Promise(() => {}), // Never resolves
+        end: () => { callOrder.push('sock.end'); }
+    };
+
+    const app = createApp({
+        ipcToken: token,
+        logoutTimeoutMs: 50,
+        connectionState: state,
+        getSock: () => mockSock,
+        onLogout: () => { callOrder.push('onLogout'); },
+        deleteAuthFolder: () => { callOrder.push('deleteAuthFolder'); }
+    });
+
+    const listener = await listen(app);
+    try {
+        const startedAt = Date.now();
+        const res = await makeRequest(listener.port, '/api/logout', 'POST', token, {});
+        const elapsedMs = Date.now() - startedAt;
+
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.body.success, true);
+        assert.ok(elapsedMs < 1500, `Expected quick timeout fallback, got ${elapsedMs}ms`);
+        assert.deepEqual(callOrder, ['onLogout', 'sock.end', 'deleteAuthFolder']);
+        assert.deepEqual(state, {
+            status: 'disconnected',
+            userInfo: null,
+            qrAvailable: false,
+            groupsSynced: false
+        });
+    } finally {
+        await closeServer(listener.server);
+    }
+});
